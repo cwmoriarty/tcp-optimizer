@@ -50,6 +50,8 @@ class DiagnosticReport:
         issues=None,
         recommendations=None,
         raw="",
+        actions=None,
+        meta=None,
     ):
         self.title = title
         self.status = status  # "OK", "WARNING", "ERROR", "INFO"
@@ -58,43 +60,58 @@ class DiagnosticReport:
         self.issues = issues or []  # list of (severity, description) tuples
         self.recommendations = recommendations or []  # list of strings
         self.raw = raw
+        self.actions = actions or []  # list of {"id": str, "label": str, ...} dicts
+        self.meta = meta or {}
+
+    def to_dict(self, cmd=""):
+        return {
+            "title": self.title,
+            "status": self.status,
+            "summary": self.summary,
+            "findings": [{"key": k, "value": v} for k, v in self.findings],
+            "issues": [{"severity": sev, "description": desc} for sev, desc in self.issues],
+            "recommendations": list(self.recommendations),
+            "actions": list(self.actions),
+            "meta": dict(self.meta),
+            "cmd": cmd,
+            "raw": self.raw,
+        }
 
     def format_text(self, cmd="", include_raw=True):
         lines = []
-        lines.append("=" * 76)
-        lines.append(f"  DIAGNOSTIC REPORT: {self.title.upper()}")
-        lines.append("=" * 76)
+        lines.append("-" * 72)
+        lines.append(f"Diagnostic Report: {self.title}")
+        lines.append("-" * 72)
         lines.append(f"Status: [{self.status}] {self.summary}")
         lines.append("")
 
         if self.findings:
             lines.append("Key Findings:")
             for k, v in self.findings:
-                lines.append(f"  • {k:22s}: {v}")
+                lines.append(f"  - {k:22s}: {v}")
             lines.append("")
 
         lines.append("Issues & Misconfigurations:")
         if self.issues:
             for severity, desc in self.issues:
-                icon = "❌" if severity == "ERROR" else ("⚠️" if severity == "WARNING" else "ℹ️")
-                lines.append(f"  {icon} [{severity}] {desc}")
+                lines.append(f"  - [{severity}] {desc}")
         else:
-            lines.append("  ✓ No misconfigurations or bottlenecks detected.")
+            lines.append("  - None detected.")
         lines.append("")
 
         if self.recommendations:
-            lines.append("Actionable Recommendations:")
+            lines.append("Recommendations:")
             for rec in self.recommendations:
-                lines.append(f"  → {rec}")
+                lines.append(f"  -> {rec}")
             lines.append("")
 
         if include_raw:
             cmd_label = f" ({cmd})" if cmd else ""
-            lines.append("-" * 76)
-            lines.append(f"RAW CLI OUTPUT{cmd_label}")
-            lines.append("-" * 76)
+            lines.append("-" * 72)
+            lines.append(f"Raw CLI Output{cmd_label}")
+            lines.append("-" * 72)
             lines.append(self.raw.strip() if self.raw.strip() else "(no output)")
-        lines.append("=" * 76)
+        lines.append("-" * 72)
         lines.append("\n")
         return "\n".join(lines)
 
@@ -404,6 +421,16 @@ def parse_wifi_output(ok, out, err, cmd="", sysctls=None):
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        meta={
+            "ssid": ssid,
+            "band": band,
+            "width": width,
+            "channel": channel_num,
+            "phy_mode": phy_mode,
+            "rssi": rssi,
+            "noise": noise,
+            "tx_rate": tx_rate,
+        },
     )
 
 
@@ -549,6 +576,8 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
     # Evaluate issues
     report_status = "OK"
 
+    actions = []
+
     if not ok and has_partial_metrics:
         report_status = "WARNING"
         issues.append((
@@ -571,11 +600,16 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
         if sysctls and sysctls.get("net.inet.tcp.delayed_ack") not in (None, "0"):
             recommendations.append(
                 f"Current net.inet.tcp.delayed_ack is {sysctls['net.inet.tcp.delayed_ack']}. "
-                "Try the 'Low-Latency / Gaming' preset (delayed_ack=0) on the Presets tab to prioritize responsiveness."
+                "Apply the 'Low-Latency / Gaming' preset (delayed_ack=0) to prioritize responsiveness."
             )
+            actions.append({
+                "id": "apply_preset",
+                "preset": "Low-Latency / Gaming",
+                "label": "Apply Low-Latency preset",
+            })
         else:
             recommendations.append(
-                "In TCP Optimizer, the 'Low-Latency / Gaming' preset sets delayed_ack=0 to prioritize responsiveness."
+                "The 'Low-Latency / Gaming' preset sets delayed_ack=0 to prioritize responsiveness."
             )
     elif resp_rating == "Medium":
         issues.append((
@@ -610,7 +644,12 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
             "TCP Window Scaling is disabled (net.inet.tcp.win_scale_factor = 0), capping TCP receive windows at 64 KB "
             "and bottlenecking high-bandwidth links."
         ))
-        recommendations.append("Apply 'Balanced Gigabit' or reset to macOS Default on the Presets tab.")
+        recommendations.append("Apply 'Balanced Gigabit' or reset to macOS Default.")
+        actions.append({
+            "id": "apply_preset",
+            "preset": "Balanced Gigabit",
+            "label": "Enable window scaling (Balanced Gigabit)",
+        })
 
     report_status = _derive_status(issues)
     if report_status == "OK":
@@ -626,6 +665,17 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        actions=actions,
+        meta={
+            "downlink_mbps": dl_mbps,
+            "uplink_mbps": _to_mbps(ul_val, ul_unit),
+            "resp_rating": resp_rating,
+            "resp_rpm": resp_rpm,
+            "resp_ms": resp_ms,
+            "idle_ms": idle_ms,
+            "interface": test_iface,
+            "endpoint": test_ep,
+        },
     )
 
 
@@ -718,6 +768,7 @@ def parse_ifconfig_output(ok, out, err, cmd="", sysctls=None):
         except ValueError:
             pass
 
+    actions = []
     for iface in active_physical:
         name = iface["name"]
         mtu = iface["mtu"]
@@ -743,17 +794,22 @@ def parse_ifconfig_output(ok, out, err, cmd="", sysctls=None):
                     f"Self-assigned IP address ({ip}) on {name}. Device failed to receive a valid DHCP lease from your router."
                 ))
                 recommendations.append(
-                    "Renew DHCP lease in Network Settings, check Wi-Fi password, or reboot your router/modem."
+                    "Renew DHCP lease, verify Wi-Fi credentials, or restart your router."
                 )
+                actions.append({
+                    "id": "renew_dhcp",
+                    "device": name,
+                    "label": f"Renew DHCP lease ({name})",
+                })
 
         # Check for 100baseTX Ethernet Bottleneck
         if "100basetx" in media_val.lower():
             report_status = "WARNING"
             issues.append((
                 "WARNING",
-                f"Wired Ethernet link on {name} negotiated at only 100 Mbps (100baseTX) instead of Gigabit (1000baseT). "
-                "This physically caps download/upload speeds to ~94 Mbps! Often caused by a damaged 8-pin Ethernet cable "
-                "(missing pairs), poor wall jack termination, or an older 10/100 switch."
+                f"Wired Ethernet link on {name} negotiated at 100 Mbps (100baseTX) instead of Gigabit (1000baseT). "
+                "This physically caps download and upload speeds to ~94 Mbps, typically due to a damaged 8-pin Ethernet cable, "
+                "poor wall jack termination, or a 10/100 switch."
             ))
             recommendations.append(
                 "Replace Ethernet cable with a Cat5e or Cat6 cable, test another router port, or check USB-C Ethernet adapter."
@@ -764,7 +820,7 @@ def parse_ifconfig_output(ok, out, err, cmd="", sysctls=None):
             report_status = "ERROR"
             issues.append((
                 "ERROR",
-                f"Interface {name} is running in half-duplex! Ethernet collisions will cause massive packet loss and throughput collapse."
+                f"Interface {name} is running in half-duplex. Ethernet collisions cause severe packet loss and throughput collapse."
             ))
             recommendations.append("Force full-duplex negotiation in Network Settings > Hardware or replace cable.")
 
@@ -773,15 +829,21 @@ def parse_ifconfig_output(ok, out, err, cmd="", sysctls=None):
             if report_status != "ERROR":
                 report_status = "WARNING"
             mss_note = ""
-            if mssdflt_val is not None and mssdflt_val > mtu - 40:
-                mss_note = f" Currently net.inet.tcp.mssdflt={mssdflt_val} exceeds MTU-40 ({mtu - 40})."
+            target_mss = max(512, mtu - 40)
+            if mssdflt_val is not None and mssdflt_val > target_mss:
+                mss_note = f" Currently net.inet.tcp.mssdflt={mssdflt_val} exceeds MTU-40 ({target_mss})."
+                actions.append({
+                    "id": "set_sysctl",
+                    "values": {"net.inet.tcp.mssdflt": target_mss},
+                    "label": f"Set TCP default MSS to {target_mss} B",
+                })
             issues.append((
                 "WARNING",
                 f"Sub-standard MTU ({mtu} bytes) on {name} (standard Ethernet is 1500). Packets larger than {mtu} bytes will be "
                 f"fragmented. If Path MTU Discovery (PMTUD) is blocked by intermediate firewalls, connections may hang or stall.{mss_note}"
             ))
             recommendations.append(
-                f"Adjust net.inet.tcp.mssdflt on the Advanced tab to {mtu - 40} bytes (MTU - 40) if connections stall."
+                f"Adjust net.inet.tcp.mssdflt to {target_mss} bytes (MTU - 40) if connections stall."
             )
         elif mtu > 1500:
             findings.append((f"Jumbo MTU on {name}", f"{mtu} bytes (Ensure all LAN switches support Jumbo Frames)"))
@@ -814,6 +876,7 @@ def parse_ifconfig_output(ok, out, err, cmd="", sysctls=None):
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        actions=actions,
     )
 
 
@@ -895,6 +958,7 @@ def parse_dns_output(
     findings = []
     issues = []
     recommendations = []
+    actions = []
 
     if not ok:
         issues.append(("ERROR", f"System DNS lookup failed: {err or out or 'no response'}"))
@@ -902,6 +966,12 @@ def parse_dns_output(
             "Check DNS resolver settings in macOS System Settings > Network.",
             "Configure reliable public DNS servers like Cloudflare (1.1.1.1) or Google (8.8.8.8).",
         ])
+        actions.append({
+            "id": "set_dns",
+            "provider": "cloudflare",
+            "servers": ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"],
+            "label": "Switch DNS to Cloudflare (1.1.1.1)",
+        })
         if comparison_ok and comparison_out:
             comp_status, comp_time, _, _ = _extract_dig_metrics(comparison_out)
             if comp_status == "NOERROR":
@@ -925,6 +995,7 @@ def parse_dns_output(
             issues=issues,
             recommendations=recommendations,
             raw=raw,
+            actions=actions,
         )
 
     is_dig = ";; ->>HEADER<<-" in out or ";; Query time:" in out
@@ -1035,6 +1106,15 @@ def parse_dns_output(
             findings.append(("Search Domains", ", ".join(search_domains[:4])))
 
     report_status = _derive_status(issues)
+    if report_status in ("WARNING", "ERROR") and not actions:
+        actions.append({
+            "id": "set_dns",
+            "provider": "cloudflare",
+            "servers": ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"],
+            "label": "Switch DNS to Cloudflare (1.1.1.1)",
+        })
+        actions.append({"id": "flush_dns", "label": "Flush DNS cache"})
+
     if report_status == "OK":
         summary = f"DNS resolution is fast and functional ({query_time_ms if query_time_ms is not None else '<25'} ms)."
     elif report_status == "WARNING":
@@ -1050,6 +1130,13 @@ def parse_dns_output(
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        actions=actions,
+        meta={
+            "query_time_ms": query_time_ms,
+            "dns_server": dns_server,
+            "dns_status": dns_status,
+            "resolved_ips": resolved_ips[:4],
+        },
     )
 
 
@@ -1212,6 +1299,13 @@ def parse_ping_output(
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        meta={
+            "gw_ip": gw_ip,
+            "gw_iface": gw_iface,
+            "gw_stats": gw_stats,
+            "inet_target": inet_target,
+            "inet_stats": inet_stats,
+        },
     )
 
 
@@ -1363,6 +1457,7 @@ def parse_tcp_stats_output(
             ))
 
     # 4. Cross-tab sysctl checks
+    actions = []
     if sysctls:
         if sysctls.get("net.inet.tcp.win_scale_factor") == "0":
             report_status = "WARNING"
@@ -1370,7 +1465,12 @@ def parse_tcp_stats_output(
                 "WARNING",
                 "TCP window scaling is disabled (net.inet.tcp.win_scale_factor=0), limiting effective receive windows to 64 KB."
             ))
-            recommendations.append("Reset or apply 'Balanced Gigabit' on the Presets tab to re-enable window scaling.")
+            recommendations.append("Apply 'Balanced Gigabit' or reset to macOS Default to re-enable window scaling.")
+            actions.append({
+                "id": "apply_preset",
+                "preset": "Balanced Gigabit",
+                "label": "Enable window scaling (Balanced Gigabit)",
+            })
 
     if not in_ok and not s_ok and not anv_ok:
         return DiagnosticReport(
@@ -1395,6 +1495,7 @@ def parse_tcp_stats_output(
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        actions=actions,
     )
 
 
@@ -1504,6 +1605,7 @@ def parse_service_order_output(
         elif is_wired and (dev in active_devs):
             active_wired.append((idx, s))
 
+    actions = []
     if wifi_idx is not None:
         for eth_idx, eth_svc in active_wired:
             if wifi_idx < eth_idx:
@@ -1513,8 +1615,13 @@ def parse_service_order_output(
                     "macOS routes traffic through the first active service in the list, so you may still be using slower Wi-Fi while plugged into Ethernet."
                 ))
                 recommendations.append(
-                    "Click 'Prioritize Ethernet Over Wi-Fi' on the Quick Fixes tab (or reorder services in System Settings > Network)."
+                    "Prioritize wired Ethernet over Wi-Fi in Quick Fixes (or reorder services in System Settings > Network)."
                 )
+                if not actions:
+                    actions.append({
+                        "id": "prioritize_ethernet",
+                        "label": "Prioritize Ethernet over Wi-Fi",
+                    })
 
     # Parse scutil --proxy for active throttling/filtering proxies
     if proxy_out:
@@ -1560,6 +1667,7 @@ def parse_service_order_output(
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        actions=actions,
     )
 
 
@@ -1599,6 +1707,7 @@ def parse_pmtud_output(probes, target="1.1.1.1", sysctls=None, interface_mtu=Non
 
     issues = []
     recommendations = []
+    actions = []
 
     mssdflt_val = None
     if sysctls and sysctls.get("net.inet.tcp.mssdflt"):
@@ -1608,14 +1717,21 @@ def parse_pmtud_output(probes, target="1.1.1.1", sysctls=None, interface_mtu=Non
             pass
 
     if path_mtu < 1500:
+        optimal_mss = max(512, path_mtu - 40)
         issues.append((
             "WARNING",
             f"Path MTU is constrained to {path_mtu} bytes (below standard 1500 Ethernet MTU). "
-            "Packets larger than {0} bytes will fragment or drop if Path MTU Discovery fails on intermediate hops.".format(path_mtu)
+            f"Packets larger than {path_mtu} bytes will fragment or drop if Path MTU Discovery fails on intermediate hops."
         ))
         recommendations.append(
-            f"Use the Quick Fixes tab to set interface MTU to {path_mtu}, or set net.inet.tcp.mssdflt to {path_mtu - 40} on the Advanced tab."
+            f"Set interface MTU to {path_mtu} and align net.inet.tcp.mssdflt to {optimal_mss}."
         )
+        actions.append({
+            "id": "set_mtu",
+            "mtu": path_mtu,
+            "sync_mss": True,
+            "label": f"Align MTU to {path_mtu} B (MSS {optimal_mss} B)",
+        })
         if mssdflt_val is not None and mssdflt_val > path_mtu - 40:
             issues.append((
                 "WARNING",
@@ -1641,6 +1757,8 @@ def parse_pmtud_output(probes, target="1.1.1.1", sysctls=None, interface_mtu=Non
         issues=issues,
         recommendations=recommendations,
         raw=raw,
+        actions=actions,
+        meta={"path_mtu": path_mtu, "optimal_mss": max(512, path_mtu - 40)},
     )
 
 
@@ -1707,34 +1825,72 @@ def extract_benchmark_metrics(
     return metrics
 
 
+BENCHMARK_SPECS = [
+    ("downlink_mbps", "Downlink Capacity", "Mbps", True, 5.0),
+    ("uplink_mbps", "Uplink Capacity", "Mbps", True, 5.0),
+    ("resp_rpm", "Responsiveness", "RPM", True, 20.0),
+    ("resp_ms", "Loaded Latency", "ms", False, 15.0),
+    ("idle_ms", "Idle Latency", "ms", False, 5.0),
+    ("gw_avg_ms", "Gateway Ping", "ms", False, 2.0),
+    ("gw_jitter_ms", "Gateway Jitter", "ms", False, 2.0),
+    ("gw_loss", "Gateway Loss", "%", False, 0.5),
+    ("inet_avg_ms", "Internet Ping", "ms", False, 5.0),
+    ("inet_loss", "Internet Loss", "%", False, 0.5),
+    ("dns_ms", "DNS Latency", "ms", False, 5.0),
+]
+
+
+def format_benchmark_findings(metrics):
+    """Format a benchmark metrics dict into human-readable (label, value_str) pairs."""
+    if not metrics:
+        return []
+    findings = []
+    seen = set()
+    for key, label, unit, _, _ in BENCHMARK_SPECS:
+        if key in metrics and metrics[key] is not None:
+            val = metrics[key]
+            seen.add(key)
+            if unit == "RPM":
+                findings.append((label, f"{int(round(val))} {unit}"))
+            else:
+                findings.append((label, f"{val:.2f} {unit}"))
+    for key, val in metrics.items():
+        if key not in seen and val is not None:
+            findings.append((key, f"{val:.2f}" if isinstance(val, float) else str(val)))
+    return findings
+
+
+def format_benchmark_raw(metrics, label="Baseline"):
+    """Format a benchmark metrics dict as clean plain-text telemetry lines."""
+    if not metrics:
+        return f"{label}: (no metrics captured)"
+    lines = [f"--- {label} Telemetry Snapshot ---"]
+    for k, v in format_benchmark_findings(metrics):
+        lines.append(f"{k:22s}: {v}")
+    return "\n".join(lines)
+
+
 def compare_benchmarks(before, after, before_label="Baseline", after_label="After Changes"):
     """Compare two benchmark metric dicts and return a DiagnosticReport summarizing deltas."""
-    specs = [
-        ("downlink_mbps", "Downlink Capacity", "Mbps", True, 5.0),
-        ("uplink_mbps", "Uplink Capacity", "Mbps", True, 5.0),
-        ("resp_rpm", "Responsiveness", "RPM", True, 20.0),
-        ("resp_ms", "Loaded Latency", "ms", False, 15.0),
-        ("idle_ms", "Idle Latency", "ms", False, 5.0),
-        ("gw_avg_ms", "Gateway Ping", "ms", False, 2.0),
-        ("gw_loss", "Gateway Loss", "%", False, 0.5),
-        ("inet_avg_ms", "Internet Ping", "ms", False, 5.0),
-        ("inet_loss", "Internet Loss", "%", False, 0.5),
-        ("dns_ms", "DNS Latency", "ms", False, 5.0),
-    ]
-
     findings = []
     issues = []
+    deltas = []
     improvements = 0
     regressions = 0
-    raw_lines = [f"{before_label}: {before}", f"{after_label}: {after}"]
+    raw_lines = [
+        format_benchmark_raw(before, label=before_label),
+        "",
+        format_benchmark_raw(after, label=after_label),
+    ]
 
-    for key, label, unit, higher_is_better, sig_threshold in specs:
+    for key, label, unit, higher_is_better, sig_threshold in BENCHMARK_SPECS:
         if key not in before or key not in after:
             continue
         b_val = before[key]
         a_val = after[key]
         delta = a_val - b_val
         sign = "+" if delta > 0 else ""
+        pct = None
         pct_str = ""
         if b_val > 0 and abs(delta) >= sig_threshold:
             pct = (delta / b_val) * 100.0
@@ -1748,6 +1904,17 @@ def compare_benchmarks(before, after, before_label="Baseline", after_label="Afte
         elif regressed:
             regressions += 1
 
+        deltas.append({
+            "key": key,
+            "label": label,
+            "unit": unit,
+            "before": round(float(b_val), 2),
+            "after": round(float(a_val), 2),
+            "delta": round(float(delta), 2),
+            "pct": round(float(pct), 1) if pct is not None else None,
+            "higher_is_better": higher_is_better,
+            "status": tag.lower(),
+        })
         findings.append((label, f"{b_val:.2f} -> {a_val:.2f} {unit} ({sign}{delta:.2f} {unit}{pct_str}) [{tag}]"))
         if regressed:
             issues.append(("WARNING", f"{label} worsened from {b_val:.2f} to {a_val:.2f} {unit} ({sign}{delta:.2f} {unit})."))
@@ -1759,6 +1926,7 @@ def compare_benchmarks(before, after, before_label="Baseline", after_label="Afte
             summary="No overlapping benchmark metrics available to compare.",
             issues=[("INFO", "Ensure both baseline and comparison runs completed.")],
             raw="\n".join(raw_lines),
+            meta={"deltas": [], "improvements": 0, "regressions": 0},
         )
 
     if regressions > 0 and improvements == 0:
@@ -1781,5 +1949,10 @@ def compare_benchmarks(before, after, before_label="Baseline", after_label="Afte
         findings=findings,
         issues=issues,
         raw="\n".join(raw_lines),
+        meta={
+            "deltas": deltas,
+            "improvements": improvements,
+            "regressions": regressions,
+        },
     )
 

@@ -15,6 +15,6 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax check
-        run: python3 -m py_compile diagnostics.py tcp_optimizer.py setup.py
-      - name: Run diagnostic unit tests
+        run: python3 -m py_compile diagnostics.py ui.py tcp_optimizer.py setup.py
+      - name: Run unit tests
         run: python3 -m unittest discover -s tests -v

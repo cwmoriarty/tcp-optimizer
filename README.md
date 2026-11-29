@@ -1,100 +1,74 @@
 # TCP Optimizer (macOS)
 
-An open-source GUI for inspecting and tuning macOS's TCP/IP stack
-(`sysctl net.inet.tcp.*`), plus diagnostics to help you find the *real*
-bottleneck before you go tweaking kernel parameters.
+A zero-dependency macOS network diagnostic, remediation, and TCP/UDP kernel tuning tool.
 
-## Before you tune anything
+Modern macOS auto-tunes TCP send and receive socket windows for most connections. When a connection feels slow or unstable, the bottleneck is usually physical Wi-Fi band/channel width, Ethernet link negotiation, router bufferbloat, DNS lookup delay, or a constrained VPN/PPPoE MTU rather than kernel buffer limits. TCP Optimizer isolates the actual bottleneck first, offers one-click fixes with automatic rollback snapshots, and lets you tune and benchmark `sysctl` parameters when kernel limits apply.
 
-Modern macOS (10.7+) already auto-tunes TCP send/receive windows for most
-connections. Manually changing these values rarely turns a 300 Mbps result
-into 900 Mbps. On a MacBook Air, the far more common culprits are:
+## Features
 
-- **Wi-Fi band/channel** — 2.4 GHz caps out well under 1 Gbps regardless of
-  your ISP plan; you need 5 GHz (or 6 GHz on Wi-Fi 6E) with a clean channel.
-- **The far end of the test** — a speed test server, or whatever you're
-  downloading from, has its own ceiling.
-- **DNS / connection setup latency** — matters more for "snappiness" than
-  for sustained throughput.
-- **Thermal/CPU throttling** on the Air under sustained saturation (no fan).
-
-The app's **Diagnostics** tab runs `networkQuality`, Wi-Fi link info, and
-interface/MTU checks so you can rule these out first. If you're on Wi-Fi,
-that's almost always worth checking before touching TCP buffers.
-
-## What it does
-
-- **Overview** — read current values for the TCP sysctl keys the app knows
-  about.
-- **Presets** — one-click bundles (`Balanced Gigabit`, `High-Throughput`,
-  `Low-Latency / Gaming`, and a reset to macOS's own defaults).
-- **Advanced** — edit each parameter individually, with a documented safe
-  range for each.
-- **Diagnostics** — Runs non-blocking background checks for Wi-Fi link info
-  (`airport` / `system_profiler`), `networkQuality`, `ifconfig`/MTU, DNS lookup
-  timing & resolver comparison (`dig` / `nslookup` / `scutil --dns`),
-  Gateway + Internet ping (`route` / `ping`), Path MTU Discovery (`ping -D`),
-  Service Order + Proxies (`networksetup` / `scutil`), and TCP + interface
-  counters (`netstat`). Each check parses raw CLI output in `diagnostics.py` into
-  a high-level report flagging misconfigurations, hardware bottlenecks (e.g.
-  2.4 GHz band, narrow 20 MHz 5 GHz channels, 100baseTX Ethernet negotiation
-  caps, bufferbloat, local vs. upstream packet loss, DHCP failure, Wi-Fi
-  prioritized over Ethernet), and cross-correlated `sysctl` recommendations
-  before displaying the raw tool output. Includes **Run All Checks**,
-  **Save Baseline Benchmark** / **Compare to Baseline**, a **Show raw CLI
-  output** toggle, and **Clear** controls.
-- **Quick Fixes** — One-click macOS network remediation for issues found in
-  Diagnostics: switch DNS resolvers (Cloudflare `1.1.1.1`, Google `8.8.8.8`,
-  Quad9 `9.9.9.9`, or reset to DHCP) with cache flush, adjust interface MTU
-  (with optional `net.inet.tcp.mssdflt` sync), renew DHCP leases, and
-  prioritize wired Ethernet over Wi-Fi.
-- **Persistence** — `sysctl -w` changes reset on every reboot. This tab can
-  install a small root-owned LaunchDaemon (`com.cwmoriarty.tcpoptimizer`)
-  that re-applies your chosen preset at boot, and an uninstall button to
-  remove it (including any legacy `com.punksm4ck.tcpoptimizer` daemon).
-
-All privileged changes go through macOS's native
-`osascript ... with administrator privileges` dialog — the app itself never
-asks for or stores your password.
+- **Overview** — 4-hop live path strip (`This Mac` → `Local gateway` → `Internet` → `DNS resolver`), optional 2-second ICMP round-trip and jitter waveform monitor, and a live table comparing all 12 supported `sysctl` parameters against stock macOS defaults.
+- **Diagnostics** — Runs fast link, interface/MTU, service priority, DNS, gateway/internet ping, Path MTU Discovery (`ping -D`), and `netstat` socket checks concurrently first, followed by `networkQuality -v` saturation testing so throughput load never skews latency readings. Each card surfaces structured findings, detected misconfigurations, inline remediation buttons, and collapsible raw CLI output.
+- **Quick Fixes** — Switch DNS resolvers (Cloudflare `1.1.1.1`, Google `8.8.8.8`, Quad9 `9.9.9.9`, or DHCP automatic) and flush `mDNSResponder`, align interface MTU with optional `net.inet.tcp.mssdflt` (`MTU - 40`) sync, renew DHCP leases, and reorder wired Ethernet ahead of Wi-Fi.
+- **Kernel Tuning** — Apply validated profiles (`Balanced Gigabit`, `High-Throughput / Large Downloads`, `Low-Latency / Gaming`, `macOS Default`) with a live diff preview, edit individual `sysctl` keys (diff-only writes with `kern.ipc.maxsockbuf` ordered first), and install or remove the root-owned boot `LaunchDaemon` (`com.cwmoriarty.tcpoptimizer`).
+- **Benchmark** — Capture a pre-change baseline across DNS, ICMP ping, throughput, and loaded responsiveness, apply fixes or profiles, and run a paired comparison chart and delta table to confirm whether changes helped.
+- **Automatic Rollback Snapshot** — Before any privileged `sysctl`, DNS, MTU, or service-order change, current settings are saved to `~/.config/tcp-optimizer/last_snapshot.json` (`0600` permissions) for one-click restoration.
 
 ## Requirements
 
-- macOS (any modern version; `networkQuality` requires macOS 12 Monterey+).
-- Python 3 with Tkinter. macOS's system Python 3 usually doesn't ship Tk;
-  easiest fix is one of:
-  - Install Python from [python.org](https://www.python.org/downloads/macos/)
-    (bundles Tk), or
-  - `brew install python-tk`
-- No third-party pip packages — everything used is Python's standard library.
+- macOS 12 Monterey or later (`networkQuality` requires Monterey+).
+- Any Python 3 installation (`/usr/bin/python3`, Homebrew `python3`, or python.org). Tkinter is **not** required.
+- Zero third-party `pip` packages (Python standard library only).
+- When Xcode Command Line Tools (`/usr/bin/swiftc`) are present, TCP Optimizer compiles and caches a lightweight native Cocoa `WKWebView` app window automatically (`~/Library/Caches/com.cwmoriarty.tcpoptimizer/`). Otherwise, it opens in your default browser.
 
-## Run it
+## Usage
+
+Launch the native desktop window:
 
 ```bash
 python3 tcp_optimizer.py
 ```
 
-## Optional: package as a real .app
+Open in your default web browser instead of the native window:
 
-You can wrap it with [`py2app`](https://py2app.readthedocs.io/) on a Mac so
-it's double-clickable from Finder:
+```bash
+python3 tcp_optimizer.py --browser
+```
+
+Run headless diagnostics in the terminal (or emit JSON for scripts):
+
+```bash
+python3 tcp_optimizer.py --cli
+python3 tcp_optimizer.py --cli --check dns --raw
+python3 tcp_optimizer.py --cli --full --json
+```
+
+Keyboard shortcuts inside the app:
+- `⌘1` – `⌘5`: Switch between Overview, Diagnostics, Quick Fixes, Kernel Tuning, and Benchmark
+- `⌘R`: Run all diagnostic checks
+- `⌘P`: Probe network path
+
+## Optional `.app` Bundle
+
+To build a standalone Finder `.app` bundle with `py2app`:
 
 ```bash
 pip3 install py2app
 python3 setup.py py2app
 ```
 
-See `setup.py` in this folder. The built app will land in `dist/`.
+## Security & Safety Notes
 
-## Safety notes
+- **Privileged operations**: Kernel `sysctl -w` writes, `networksetup` DNS/MTU/service-order changes, DHCP renewal, and `LaunchDaemon` management prompt through macOS's native `osascript ... with administrator privileges` dialog. TCP Optimizer never reads or stores your password.
+- **Scope of changes**: Kernel Tuning modifies `sysctl` socket buffer, window scaling, MSS, delayed ACK, and ECN/L4S parameters. Quick Fixes explicitly modify macOS DNS resolvers, interface MTU, DHCP leases, or network service routing priority when triggered by you, after recording a local rollback snapshot. Firewall rules (`pf` / Application Firewall) are never modified.
+- **Loopback API hardening**: The local UI server binds strictly to `127.0.0.1` and requires both a per-launch cryptographic `X-Session-Token` header and loopback `Origin` verification on every `/api/*` request.
+- **Boot persistence**: Removing the `LaunchDaemon` deletes `/Library/LaunchDaemons/com.cwmoriarty.tcpoptimizer.plist` and `/usr/local/sbin/tcpoptimizer-apply.sh` (plus any legacy `com.punksm4ck.tcpoptimizer` plist). Use **macOS Default (reset)** or **Restore previous settings** to revert live kernel values immediately without rebooting.
 
-- Every value in the Advanced tab has a min/max sanity range enforced
-  before it's ever sent to `sysctl`.
-- Nothing here modifies firewall rules, routing, or DNS resolvers — it's
-  scoped to TCP buffer/window/ack behavior only.
-- Uninstalling persistence removes the LaunchDaemon and its script; it does
-  *not* revert sysctl values already in effect until your next reboot (use
-  the "macOS Default (reset)" preset for that).
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## License
 
-MIT — see `LICENSE`. Do whatever you want with it.
+MIT — see [LICENSE](LICENSE).

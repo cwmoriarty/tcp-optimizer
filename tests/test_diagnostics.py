@@ -17,6 +17,8 @@ from diagnostics import (
     compare_benchmarks,
     extract_benchmark_metrics,
     extract_default_gateway,
+    format_benchmark_findings,
+    format_benchmark_raw,
     parse_dns_output,
     parse_ifconfig_output,
     parse_network_services,
@@ -586,16 +588,16 @@ tcp:
             raw=raw_cmd_output,
         )
         formatted = rep.format_text(cmd="sample_tool -v", include_raw=True)
-        self.assertIn("DIAGNOSTIC REPORT: SAMPLE TEST", formatted)
+        self.assertIn("Diagnostic Report: Sample Test", formatted)
         self.assertIn("Status: [WARNING] Potential bottleneck detected.", formatted)
         self.assertIn("Key1                  : Val1", formatted)
-        self.assertIn("⚠️ [WARNING] Bottleneck issue occurred.", formatted)
-        self.assertIn("→ Try fixing setting X.", formatted)
-        self.assertIn("RAW CLI OUTPUT (sample_tool -v)", formatted)
+        self.assertIn("- [WARNING] Bottleneck issue occurred.", formatted)
+        self.assertIn("-> Try fixing setting X.", formatted)
+        self.assertIn("Raw CLI Output (sample_tool -v)", formatted)
         self.assertIn(raw_cmd_output, formatted)
 
         no_raw = rep.format_text(cmd="sample_tool -v", include_raw=False)
-        self.assertNotIn("RAW CLI OUTPUT", no_raw)
+        self.assertNotIn("Raw CLI Output", no_raw)
         self.assertNotIn(raw_cmd_output, no_raw)
 
     # ------------------------------------------------------------------ #
@@ -787,6 +789,37 @@ en8: flags=8863<UP> mtu 1500
         self.assertEqual(rep.status, "OK")
         self.assertIn("Measured improvement", rep.summary)
         self.assertIn("IMPROVED", dict(rep.findings).get("DNS Latency", ""))
+        self.assertTrue(len(rep.meta.get("deltas", [])) >= 4)
+        dns_delta = next(d for d in rep.meta["deltas"] if d["key"] == "dns_ms")
+        self.assertEqual(dns_delta["status"], "improved")
+        self.assertEqual(dns_delta["before"], 180.0)
+        self.assertEqual(dns_delta["after"], 12.0)
+
+        human_base = dict(format_benchmark_findings(before))
+        self.assertEqual(human_base.get("Downlink Capacity"), "120.00 Mbps")
+        self.assertEqual(human_base.get("Responsiveness"), "171 RPM")
+        self.assertIn("Downlink Capacity", format_benchmark_raw(before, label="Baseline"))
+
+    def test_structured_remediation_actions_on_bottlenecks(self):
+        # 1. Service priority action
+        svc_out = "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) USB LAN\n(Hardware Port: USB LAN, Device: en8)\n"
+        if_out = "en0: flags=8863<UP> mtu 1500\n\tstatus: active\nen8: flags=8863<UP> mtu 1500\n\tinet 192.168.1.9\n\tstatus: active\n"
+        rep_svc = parse_service_order_output(True, svc_out, "", ifconfig_out=if_out)
+        self.assertEqual([a["id"] for a in rep_svc.actions], ["prioritize_ethernet"])
+
+        # 2. PMTUD action
+        rep_mtu = parse_pmtud_output([(1472, False, "", "frag"), (1392, True, "ok", "")], target="1.1.1.1")
+        self.assertEqual(rep_mtu.actions[0]["id"], "set_mtu")
+        self.assertEqual(rep_mtu.actions[0]["mtu"], 1420)
+
+        # 3. TCP stats window scaling action
+        rep_tcp = parse_tcp_stats_output(
+            True, "Name Mtu Network Address Ipkts Ierrs Opkts Oerrs Coll\nen0 1500 <Link#1> aa 10 0 10 0 0", "",
+            True, "", "", True, "", "",
+            sysctls={"net.inet.tcp.win_scale_factor": "0"},
+        )
+        self.assertEqual(rep_tcp.actions[0]["id"], "apply_preset")
+        self.assertEqual(rep_tcp.actions[0]["preset"], "Balanced Gigabit")
 
 
 if __name__ == "__main__":

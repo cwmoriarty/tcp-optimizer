@@ -1,41 +1,49 @@
 #!/usr/bin/env python3
 """
 TCP Optimizer for macOS
-------------------------
-An open-source GUI for inspecting and tuning macOS TCP/IP stack
-parameters (sysctl net.inet.tcp.*) that can affect throughput and
-latency on high-bandwidth connections.
+-----------------------
+Diagnostic, network remediation, and kernel TCP/UDP tuning tool for macOS.
 
-Honest caveat baked into the app itself (see the Overview tab):
-modern macOS already auto-tunes TCP send/receive windows, so manual
-tuning usually yields small, situational gains. The bigger wins on a
-MacBook Air are almost always Wi‑Fi band/channel, DNS, or an upstream
-bottleneck — the Diagnostics tab exists to help you tell the
-difference before you start changing kernel parameters.
+Separates physical Wi-Fi, Ethernet negotiation, DNS, MTU, packet-loss, and
+bufferbloat bottlenecks from kernel socket buffer limits, provides one-click
+remediations with pre-change rollback snapshots, and hosts a native macOS
+WKWebView desktop interface (with browser fallback and `--cli` mode) using
+only Python's standard library.
 
-Requires: macOS, Python 3 with Tkinter (the python.org installer
-bundles Tk; Homebrew's `python-tk` package also works), no third
-party dependencies.
-
-Run with:  python3 tcp_optimizer.py
+Run desktop app:   python3 tcp_optimizer.py
+Run in browser:    python3 tcp_optimizer.py --browser
+Run headless CLI:  python3 tcp_optimizer.py --cli
 """
 
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+import hmac
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
+from pathlib import Path
 import platform
-import queue
+import re
+import secrets
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
-from tkinter import messagebox, scrolledtext, ttk
+from urllib.parse import urlparse
 
 from diagnostics import (
+    DiagnosticReport,
+    _active_devices_from_ifconfig,
     compare_benchmarks,
     extract_benchmark_metrics,
     extract_default_gateway,
+    format_benchmark_findings,
+    format_benchmark_raw,
     parse_dns_output,
     parse_ifconfig_output,
     parse_network_services,
@@ -46,93 +54,132 @@ from diagnostics import (
     parse_tcp_stats_output,
     parse_wifi_output,
 )
+from ui import launch_ui, render_app_html
 
 APP_NAME = "TCP Optimizer"
+APP_VERSION = "2.0.0"
 LAUNCH_DAEMON_LABEL = "com.cwmoriarty.tcpoptimizer"
 LEGACY_LAUNCH_DAEMON_LABEL = "com.punksm4ck.tcpoptimizer"
 LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LAUNCH_DAEMON_LABEL}.plist"
 LEGACY_LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LEGACY_LAUNCH_DAEMON_LABEL}.plist"
 SCRIPT_INSTALL_PATH = "/usr/local/sbin/tcpoptimizer-apply.sh"
+DEFAULT_SNAPSHOT_PATH = Path.home() / ".config" / "tcp-optimizer" / "last_snapshot.json"
+
+AIRPORT_BIN = (
+    "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/"
+    "Current/Resources/airport"
+)
 
 # ---------------------------------------------------------------------------
-# The sysctl keys this app understands. `safe_max`/`safe_min` are sanity
-# bounds so a typo or slider mistake can't set something pathological.
+# Supported macOS sysctl keys with documented bounds.
 # ---------------------------------------------------------------------------
 TCP_KEYS = {
     "net.inet.tcp.sendspace": {
-        "label": "Send buffer (bytes)", "min": 16384, "max": 4194304, "kind": "int",
-        "help": "Initial per-socket send buffer. macOS autotunes above this once rfc1323 is on.",
+        "label": "Send buffer (bytes)",
+        "min": 16384,
+        "max": 4194304,
+        "kind": "int",
+        "help": "Initial per-socket send buffer; macOS auto-tunes above this when window scaling is active.",
     },
     "net.inet.tcp.recvspace": {
-        "label": "Receive buffer (bytes)", "min": 16384, "max": 4194304, "kind": "int",
+        "label": "Receive buffer (bytes)",
+        "min": 16384,
+        "max": 4194304,
+        "kind": "int",
         "help": "Initial per-socket receive buffer.",
     },
     "net.inet.tcp.autorcvbufmax": {
-        "label": "Auto-tune recv buffer max (bytes)", "min": 65536, "max": 16777216, "kind": "int",
-        "help": "Ceiling for macOS's automatic receive-window growth on fast/long links.",
+        "label": "Auto-tune recv buffer max (bytes)",
+        "min": 65536,
+        "max": 16777216,
+        "kind": "int",
+        "help": "Ceiling for automatic receive-window growth on high bandwidth-delay links.",
     },
     "net.inet.tcp.autosndbufmax": {
-        "label": "Auto-tune send buffer max (bytes)", "min": 65536, "max": 16777216, "kind": "int",
+        "label": "Auto-tune send buffer max (bytes)",
+        "min": 65536,
+        "max": 16777216,
+        "kind": "int",
         "help": "Ceiling for automatic send-window growth.",
     },
     "net.inet.tcp.win_scale_factor": {
-        "label": "Window scale factor", "min": 0, "max": 8, "kind": "int",
-        "help": "TCP window scaling exponent (RFC 1323). Higher allows a larger effective window on high-bandwidth-delay links. A nonzero value here means scaling is already on \u2014 recent macOS has no separate rfc1323 on/off knob.",
+        "label": "Window scale factor",
+        "min": 0,
+        "max": 8,
+        "kind": "int",
+        "help": "RFC 1323 window scaling exponent; nonzero enables scaling above 64 KB.",
     },
     "net.inet.tcp.delayed_ack": {
-        "label": "Delayed ACK mode", "min": 0, "max": 3, "kind": "int",
-        "help": "0 disables delayed ACKs (lower latency, more ACK traffic); 3 is the macOS default heuristic.",
+        "label": "Delayed ACK mode",
+        "min": 0,
+        "max": 3,
+        "kind": "int",
+        "help": "0 disables delayed ACKs (lower interactive latency); 3 is the macOS heuristic default.",
     },
     "net.inet.tcp.mssdflt": {
-        "label": "Default MSS (bytes)", "min": 512, "max": 1460, "kind": "int",
-        "help": "Default maximum segment size used before path MTU discovery completes.",
+        "label": "Default MSS (bytes)",
+        "min": 512,
+        "max": 1460,
+        "kind": "int",
+        "help": "Default TCP maximum segment size before Path MTU Discovery completes.",
     },
     "net.inet.tcp.ecn": {
-        "label": "ECN mode (0=off, 1=on)", "min": 0, "max": 2, "kind": "int",
-        "help": "Explicit Congestion Notification lets ECN-capable routers signal congestion before dropping packets.",
+        "label": "ECN mode (0=off, 1=on)",
+        "min": 0,
+        "max": 2,
+        "kind": "int",
+        "help": "Explicit Congestion Notification allows routers to signal queue pressure without dropping packets.",
     },
     "net.inet.tcp.l4s": {
-        "label": "L4S mode (0=off, 1=on)", "min": 0, "max": 1, "kind": "int",
-        "help": "Low Latency, Low Loss, Scalable Throughput (L4S) congestion signaling on supported macOS/networks.",
+        "label": "L4S mode (0=off, 1=on)",
+        "min": 0,
+        "max": 1,
+        "kind": "int",
+        "help": "Low Latency, Low Loss, Scalable Throughput signaling on supported links.",
     },
     "net.inet.tcp.accurate_ecn": {
-        "label": "Accurate ECN (0=off, 1=on)", "min": 0, "max": 1, "kind": "int",
-        "help": "Accurate ECN feedback for finer congestion reporting.",
+        "label": "Accurate ECN (0=off, 1=on)",
+        "min": 0,
+        "max": 1,
+        "kind": "int",
+        "help": "Finer congestion feedback reporting for ECN/L4S flows.",
     },
     "net.inet.udp.recvspace": {
-        "label": "UDP/QUIC recv buffer (bytes)", "min": 42080, "max": 8388608, "kind": "int",
-        "help": "Maximum incoming UDP datagram buffer size (affects QUIC / HTTP/3, FaceTime, WireGuard).",
+        "label": "UDP/QUIC recv buffer (bytes)",
+        "min": 42080,
+        "max": 8388608,
+        "kind": "int",
+        "help": "Incoming UDP socket buffer ceiling (affects HTTP/3 QUIC, FaceTime, and WireGuard).",
     },
     "kern.ipc.maxsockbuf": {
-        "label": "Max socket buffer (bytes)", "min": 2097152, "max": 33554432, "kind": "int",
-        "help": "Global ceiling for TCP/UDP socket buffer auto-tuning; must be >= autorcvbufmax/autosndbufmax.",
+        "label": "Max socket buffer (bytes)",
+        "min": 2097152,
+        "max": 33554432,
+        "kind": "int",
+        "help": "Global kernel socket buffer ceiling; must be >= autorcvbufmax and autosndbufmax.",
     },
 }
-# Keys that existed on older macOS releases but return "unknown oid" on
-# current ones (confirmed via Overview -> unavailable, and via a failed
-# sysctl -w). Kept out of TCP_KEYS/PRESETS entirely so they can't silently
-# abort an apply chain; noted here for anyone diffing against older forks.
+
 REMOVED_UNSUPPORTED_KEYS = ["net.inet.tcp.rfc1323", "net.inet.tcp.slowstart_flightsize"]
 
 PRESETS = {
-    "macOS Default (reset)": None,  # handled specially: reset via reboot-equivalent defaults
     "Balanced Gigabit": {
-        "kern.ipc.maxsockbuf": 8388608,
+        "kern.ipc.maxsockbuf": 16777216,
         "net.inet.tcp.sendspace": 262144,
         "net.inet.tcp.recvspace": 262144,
-        "net.inet.tcp.autorcvbufmax": 4194304,
-        "net.inet.tcp.autosndbufmax": 4194304,
+        "net.inet.tcp.autorcvbufmax": 8388608,
+        "net.inet.tcp.autosndbufmax": 8388608,
         "net.inet.tcp.win_scale_factor": 6,
         "net.inet.tcp.delayed_ack": 3,
         "net.inet.tcp.ecn": 1,
     },
     "High-Throughput / Large Downloads": {
-        "kern.ipc.maxsockbuf": 16777216,
+        "kern.ipc.maxsockbuf": 33554432,
         "net.inet.tcp.sendspace": 524288,
         "net.inet.tcp.recvspace": 524288,
-        "net.inet.tcp.autorcvbufmax": 8388608,
-        "net.inet.tcp.autosndbufmax": 8388608,
-        "net.inet.udp.recvspace": 2097152,
+        "net.inet.tcp.autorcvbufmax": 16777216,
+        "net.inet.tcp.autosndbufmax": 16777216,
+        "net.inet.udp.recvspace": 4194304,
         "net.inet.tcp.win_scale_factor": 8,
         "net.inet.tcp.delayed_ack": 3,
         "net.inet.tcp.ecn": 1,
@@ -140,25 +187,23 @@ PRESETS = {
     "Low-Latency / Gaming": {
         "net.inet.tcp.sendspace": 131072,
         "net.inet.tcp.recvspace": 131072,
-        "net.inet.tcp.autorcvbufmax": 2097152,
-        "net.inet.tcp.autosndbufmax": 2097152,
+        "net.inet.tcp.autorcvbufmax": 4194304,
+        "net.inet.tcp.autosndbufmax": 4194304,
         "net.inet.tcp.win_scale_factor": 4,
         "net.inet.tcp.delayed_ack": 0,
         "net.inet.tcp.ecn": 1,
         "net.inet.tcp.l4s": 1,
         "net.inet.tcp.accurate_ecn": 1,
     },
+    "macOS Default (reset)": None,
 }
 
-# macOS's own defaults, used by the reset preset. These are the common
-# out-of-the-box values on recent macOS releases; harmless if slightly off
-# since they only matter until next reboot anyway.
 MACOS_DEFAULTS = {
     "kern.ipc.maxsockbuf": 8388608,
     "net.inet.tcp.sendspace": 131072,
     "net.inet.tcp.recvspace": 131072,
-    "net.inet.tcp.autorcvbufmax": 2097152,
-    "net.inet.tcp.autosndbufmax": 2097152,
+    "net.inet.tcp.autorcvbufmax": 4194304,
+    "net.inet.tcp.autosndbufmax": 4194304,
     "net.inet.udp.recvspace": 786896,
     "net.inet.tcp.win_scale_factor": 3,
     "net.inet.tcp.delayed_ack": 3,
@@ -174,7 +219,7 @@ def is_macos():
 
 
 def run(cmd, timeout=15):
-    """Run a non-privileged command, return (ok, stdout, stderr)."""
+    """Run a non-privileged command and return `(ok, stdout, stderr)`."""
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return p.returncode == 0, p.stdout.strip(), p.stderr.strip()
@@ -190,33 +235,110 @@ def run(cmd, timeout=15):
 
 def run_privileged(shell_command):
     """
-    Run a shell command as admin via macOS's native authorization dialog
-    (osascript 'with administrator privileges'). No password is ever
-    handled by this app directly.
+    Execute a shell command as root via macOS's native authentication dialog
+    (`osascript ... with administrator privileges`). Passwords are never read
+    or stored by this process.
     """
     escaped = shell_command.replace("\\", "\\\\").replace('"', '\\"')
     osa = f'do shell script "{escaped}" with administrator privileges'
     return run(["osascript", "-e", osa], timeout=90)
 
 
+def parse_batch_sysctl_output(stdout_text, keys=None):
+    """
+    Parse batched `sysctl key1 key2 ...` output (`key: value` on macOS or
+    `key = value` on Linux) into `{key: str_val_or_None}`.
+    """
+    target_keys = list(keys) if keys is not None else list(TCP_KEYS.keys())
+    parsed = {k: None for k in target_keys}
+    for line in (stdout_text or "").splitlines():
+        m = re.match(r"^([a-zA-Z0-9_.]+)\s*[:=]\s*(.+)$", line.strip())
+        if m:
+            k, v = m.group(1), m.group(2).strip()
+            if k in parsed:
+                parsed[k] = v
+    return parsed
+
+
+def read_sysctl(key):
+    ok, out, _ = run(["sysctl", "-n", key], timeout=5)
+    return out if ok else None
+
+
+def read_all_tcp_sysctls():
+    """
+    Read all supported `TCP_KEYS` in a single `sysctl` subprocess (~5 ms)
+    instead of spawning 12 separate processes. Unknown OIDs on older/newer
+    macOS versions emit to stderr while valid OIDs still print on stdout.
+    """
+    keys = list(TCP_KEYS.keys())
+    _, out, _ = run(["sysctl", *keys], timeout=5)
+    return parse_batch_sysctl_output(out, keys=keys)
+
+
+def order_sysctl_writes(values):
+    """Ensure `kern.ipc.maxsockbuf` is applied first when raising socket buffers."""
+    if "kern.ipc.maxsockbuf" not in values:
+        return dict(values)
+    ordered = {"kern.ipc.maxsockbuf": values["kern.ipc.maxsockbuf"]}
+    for k, v in values.items():
+        if k != "kern.ipc.maxsockbuf":
+            ordered[k] = v
+    return ordered
+
+
+def prepare_sysctl_diff(requested_values, current_sysctls=None):
+    """
+    Validate requested `{key: value}` bounds against `TCP_KEYS`, filter out
+    keys that already match `current_sysctls`, and order `kern.ipc.maxsockbuf`
+    first. Raises `ValueError` on invalid keys or out-of-range values.
+    """
+    if not isinstance(requested_values, dict):
+        raise ValueError("Expected a mapping of sysctl keys to integer values.")
+
+    live = current_sysctls if current_sysctls is not None else read_all_tcp_sysctls()
+    validated = {}
+    for key, raw_val in requested_values.items():
+        if key not in TCP_KEYS:
+            raise ValueError(f"Unsupported sysctl key: {key}")
+        meta = TCP_KEYS[key]
+        if isinstance(raw_val, bool):
+            raise ValueError(f"{key}: '{raw_val}' is not a valid integer.")
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key}: '{raw_val}' is not a valid integer.") from exc
+        if not (meta["min"] <= val <= meta["max"]):
+            raise ValueError(
+                f"{key}: {val} is outside the safe range {meta['min']}–{meta['max']}."
+            )
+        if live.get(key) is not None and str(live[key]) == str(val):
+            continue
+        validated[key] = val
+
+    return order_sysctl_writes(validated)
+
+
 def apply_sysctl_values(values):
     """
-    Apply a dict of {sysctl_key: value} as a single privileged operation,
-    but with each key set independently (';' not '&&') so one unknown or
-    rejected oid can't silently block the rest from applying. Returns
-    (all_ok, applied_list, failed_list, raw_output).
+    Apply `{sysctl_key: int_val}` in a single privileged call, isolating each
+    write with `;` so an unsupported OID on a specific macOS release cannot
+    abort the rest of the batch.
     """
     if not values:
         return True, [], [], ""
-    parts = [
-        f"(sysctl -w {k}={v} >/dev/null 2>&1 && echo APPLIED:{k}) || echo FAILED:{k}"
-        for k, v in values.items()
-    ]
+    ordered = order_sysctl_writes(values)
+    parts = []
+    for k, v in ordered.items():
+        if k not in TCP_KEYS:
+            raise ValueError(f"Unsupported sysctl key: {k}")
+        int_v = int(v)
+        parts.append(f"(sysctl -w {k}={int_v} >/dev/null 2>&1 && echo APPLIED:{k}) || echo FAILED:{k}")
+
     ok, out, err = run_privileged(" ; ".join(parts))
     if not ok and not out:
-        # The privileged call itself failed (e.g. auth cancelled) before
-        # any of the per-key echoes ran.
-        return False, [], list(values.keys()), err or out
+        return False, [], list(ordered.keys()), err or out
+
     applied, failed = [], []
     for line in out.splitlines():
         if line.startswith("APPLIED:"):
@@ -226,476 +348,423 @@ def apply_sysctl_values(values):
     return (len(failed) == 0), applied, failed, out
 
 
-def read_sysctl(key):
-    ok, out, _ = run(["sysctl", "-n", key])
-    if ok:
-        return out
-    return None
+def _parse_single_ping_rtt(out):
+    """Extract single-probe RTT in ms from `ping -c 1` output."""
+    m = re.search(r"time[=<]([\d\.]+)\s*ms", out or "")
+    if m:
+        return float(m.group(1))
+    m_avg = re.search(
+        r"round-trip min/avg/max/stddev\s*=\s*[\d\.]+/([\d\.]+)/",
+        out or "",
+    )
+    return float(m_avg.group(1)) if m_avg else None
 
 
-def read_all_tcp_sysctls():
-    """Return a dict of current values for all known TCP_KEYS."""
-    return {key: read_sysctl(key) for key in TCP_KEYS}
+def _parse_mtu_int(mtu_output):
+    """Extract numeric MTU from `networksetup -getMTU <service>` output."""
+    m = re.search(r"Current Setting:\s*(\d+)", mtu_output or "")
+    return int(m.group(1)) if m else None
 
 
-class TCPOptimizerApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title(APP_NAME)
-        self.root.geometry("820x660")
-        self.entries = {}
-        self._diag_history = []  # list of (DiagnosticReport, cmd_str)
-        self._diag_queue = queue.Queue()
-        self._diag_running = False
-        self._diag_buttons = []
-        self._baseline_benchmark = None
-        self._services_cache = []
+def _parse_dns_servers_list(dns_output):
+    """Parse `networksetup -getdnsservers <service>` into server list or `['Empty']`."""
+    if not dns_output or "There aren't any DNS Servers" in dns_output:
+        return ["Empty"]
+    servers = [line.strip() for line in dns_output.splitlines() if line.strip()]
+    return servers if servers else ["Empty"]
 
-        if not is_macos():
-            messagebox.showwarning(
-                APP_NAME,
-                "This tool reads/writes macOS sysctl parameters and won't "
-                "function on this OS. The UI will still load so you can "
-                "review it, but Apply/Read actions will fail.",
-            )
 
-        nb = ttk.Notebook(root)
-        nb.pack(fill="both", expand=True, padx=8, pady=8)
+class SnapshotManager:
+    """
+    Persists pre-change sysctl, DNS, MTU, and service-priority state to disk
+    (`0600` permissions) so privileged modifications can be reverted in one click.
+    """
 
-        self.tab_overview = ttk.Frame(nb)
-        self.tab_optimize = ttk.Frame(nb)
-        self.tab_advanced = ttk.Frame(nb)
-        self.tab_diag = ttk.Frame(nb)
-        self.tab_fixes = ttk.Frame(nb)
-        self.tab_persist = ttk.Frame(nb)
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else DEFAULT_SNAPSHOT_PATH
 
-        nb.add(self.tab_overview, text="Overview")
-        nb.add(self.tab_optimize, text="Presets")
-        nb.add(self.tab_advanced, text="Advanced")
-        nb.add(self.tab_diag, text="Diagnostics")
-        nb.add(self.tab_fixes, text="Quick Fixes")
-        nb.add(self.tab_persist, text="Persistence")
+    def load(self):
+        if not self.path.exists():
+            return None
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else None
+        except (OSError, json.JSONDecodeError):
+            return None
 
-        self._build_overview()
-        self._build_optimize()
-        self._build_advanced()
-        self._build_diagnostics()
-        self._build_quick_fixes()
-        self._build_persistence()
+    def summary(self):
+        snap = self.load()
+        if not snap:
+            return None
+        return {
+            "timestamp": snap.get("timestamp"),
+            "reason": snap.get("reason"),
+        }
 
-    # ------------------------------------------------------------------ #
-    # Overview
-    # ------------------------------------------------------------------ #
-    def _build_overview(self):
-        f = self.tab_overview
-        note = (
-            "Modern macOS already auto-tunes TCP send/receive windows for "
-            "most connections, so manual tuning here usually produces small, "
-            "situational gains rather than a jump from, say, 300 Mbps to "
-            "900 Mbps. If you're not seeing full 1 Gbps throughput, check "
-            "the Diagnostics tab first \u2014 Wi‑Fi band/channel, DNS latency, "
-            "and the actual server/link you're testing against are the more "
-            "common bottlenecks on a MacBook Air."
-        )
-        lbl = tk.Label(f, text=note, wraplength=740, justify="left", fg="#444")
-        lbl.pack(anchor="w", padx=10, pady=(10, 6))
+    def save(self, reason, sysctls, services_detail):
+        clean_sysctls = {}
+        for k, v in (sysctls or {}).items():
+            if k in TCP_KEYS and v is not None:
+                try:
+                    clean_sysctls[k] = int(v)
+                except ValueError:
+                    pass
 
-        btn_row = ttk.Frame(f)
-        btn_row.pack(fill="x", padx=10, pady=4)
-        ttk.Button(btn_row, text="Refresh current values", command=self.refresh_overview).pack(side="left")
+        svc_map = {}
+        svc_order = []
+        for s in services_detail or []:
+            name = s["name"]
+            svc_order.append(name)
+            svc_map[name] = {
+                "dns_servers": s.get("dns_raw_list") or ["Empty"],
+                "mtu": s.get("mtu_int"),
+            }
 
-        self.overview_text = scrolledtext.ScrolledText(f, height=22, font=("Menlo", 11), state="disabled")
-        self.overview_text.pack(fill="both", expand=True, padx=10, pady=8)
-        self.refresh_overview()
+        payload = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "reason": reason,
+            "sysctls": clean_sysctls,
+            "service_order": svc_order,
+            "services": svc_map,
+        }
 
-    def refresh_overview(self):
-        lines = []
-        for key, meta in TCP_KEYS.items():
-            val = read_sysctl(key)
-            lines.append(f"{key:38s} = {val if val is not None else 'unavailable':>10}   ({meta['label']})")
-        self.overview_text.config(state="normal")
-        self.overview_text.delete("1.0", tk.END)
-        self.overview_text.insert(tk.END, "\n".join(lines))
-        self.overview_text.config(state="disabled")
+        parent = self.path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
 
-    # ------------------------------------------------------------------ #
-    # Presets
-    # ------------------------------------------------------------------ #
-    def _build_optimize(self):
-        f = self.tab_optimize
-        tk.Label(
-            f, text="Presets apply a known-safe bundle of sysctl values immediately.\n"
-                    "They do NOT persist across reboot unless you also install the\n"
-                    "LaunchDaemon on the Persistence tab.",
-            justify="left", fg="#444"
-        ).pack(anchor="w", padx=10, pady=10)
+        fd, tmp_name = tempfile.mkstemp(prefix=".snap-", dir=str(parent))
+        try:
+            os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_name, self.path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        return self.summary()
 
-        for name in PRESETS:
-            row = ttk.Frame(f)
-            row.pack(fill="x", padx=10, pady=4)
-            ttk.Button(row, text=f"Apply: {name}", width=32,
-                       command=lambda n=name: self.apply_preset(n)).pack(side="left")
+    def build_restore_commands(self, snapshot):
+        """Construct shell command list to restore `snapshot` in a single admin prompt."""
+        cmds = []
+        sysctls = order_sysctl_writes(snapshot.get("sysctls") or {})
+        for k, v in sysctls.items():
+            if k in TCP_KEYS:
+                cmds.append(f"(sysctl -w {k}={int(v)} >/dev/null 2>&1 || true)")
 
-        self.preset_status = tk.Label(f, text="", fg="#0a7a0a", wraplength=740, justify="left")
-        self.preset_status.pack(anchor="w", padx=10, pady=10)
+        for svc_name, cfg in (snapshot.get("services") or {}).items():
+            dns_list = cfg.get("dns_servers") or ["Empty"]
+            dns_args = " ".join(shlex.quote(str(x)) for x in dns_list)
+            cmds.append(f"(networksetup -setdnsservers {shlex.quote(svc_name)} {dns_args} >/dev/null 2>&1 || true)")
+            mtu_int = cfg.get("mtu")
+            if isinstance(mtu_int, int) and 576 <= mtu_int <= 9000:
+                cmds.append(f"(networksetup -setMTU {shlex.quote(svc_name)} {mtu_int} >/dev/null 2>&1 || true)")
 
-    def apply_preset(self, name):
-        values = PRESETS[name]
-        if values is None:
-            values = MACOS_DEFAULTS
-        all_ok, applied, failed, raw = apply_sysctl_values(values)
-        if all_ok:
-            self.preset_status.config(
-                text=f"Applied '{name}' successfully ({len(applied)} values set).", fg="#0a7a0a"
-            )
-        elif applied:
-            self.preset_status.config(
-                text=(f"Applied '{name}' partially: {len(applied)} of {len(values)} values set.\n"
-                      f"Skipped (not supported on this macOS): {', '.join(failed)}"),
-                fg="#a36a00",
-            )
-        else:
-            self.preset_status.config(text=f"Failed to apply '{name}'.\n{raw}", fg="#a30000")
-        self.refresh_overview()
-        self.reload_advanced()
+        order = snapshot.get("service_order") or []
+        if order:
+            order_args = " ".join(shlex.quote(str(n)) for n in order)
+            cmds.append(f"(networksetup -ordernetworkservices {order_args} >/dev/null 2>&1 || true)")
 
-    # ------------------------------------------------------------------ #
-    # Advanced (manual per-key editing)
-    # ------------------------------------------------------------------ #
-    def _build_advanced(self):
-        f = self.tab_advanced
-        canvas = tk.Canvas(f, borderwidth=0, highlightthickness=0)
-        scroll = ttk.Scrollbar(f, orient="vertical", command=canvas.yview)
-        inner = ttk.Frame(canvas)
-        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.configure(yscrollcommand=scroll.set)
-        canvas.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
-        scroll.pack(side="right", fill="y")
+        cmds.append("(dscacheutil -flushcache >/dev/null 2>&1; killall -HUP mDNSResponder >/dev/null 2>&1 || true)")
+        return cmds
 
-        for key, meta in TCP_KEYS.items():
-            row = ttk.Frame(inner)
-            row.pack(fill="x", pady=6, padx=6)
-            tk.Label(row, text=meta["label"], width=32, anchor="w").grid(row=0, column=0, sticky="w")
-            var = tk.StringVar(value=read_sysctl(key) or "")
-            entry = ttk.Entry(row, textvariable=var, width=12)
-            entry.grid(row=0, column=1, padx=6)
-            tk.Label(row, text=f"({meta['min']}\u2013{meta['max']})", fg="#777").grid(row=0, column=2, padx=4)
-            self.entries[key] = var
-            tk.Label(row, text=meta["help"], fg="#666", wraplength=540, justify="left").grid(
-                row=1, column=0, columnspan=3, sticky="w", pady=(2, 0)
-            )
+    def restore(self):
+        snap = self.load()
+        if not snap:
+            return False, "No saved snapshot found to restore."
+        cmds = self.build_restore_commands(snap)
+        ok, out, err = run_privileged(" ; ".join(cmds))
+        if not ok:
+            return False, err or out or "Administrator authorization cancelled."
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+        return True, f"Restored settings captured {snap.get('timestamp', 'earlier')}."
 
-        btn_row = ttk.Frame(inner)
-        btn_row.pack(fill="x", pady=14, padx=6)
-        ttk.Button(btn_row, text="Reload current values", command=self.reload_advanced).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="Apply all changed values", command=self.apply_advanced).pack(side="left", padx=4)
 
-        self.advanced_status = tk.Label(inner, text="", fg="#0a7a0a", wraplength=680, justify="left")
-        self.advanced_status.pack(anchor="w", padx=6, pady=6)
+class TCPOptimizerEngine:
+    """Thread-safe diagnostic, remediation, and sysctl tuning engine."""
 
-    def reload_advanced(self):
-        for key, var in self.entries.items():
-            var.set(read_sysctl(key) or "")
-
-    def apply_advanced(self):
-        to_apply = {}
-        for key, var in self.entries.items():
-            raw = var.get().strip()
-            if raw == "":
-                continue
-            meta = TCP_KEYS[key]
-            try:
-                val = int(raw)
-            except ValueError:
-                messagebox.showerror(APP_NAME, f"{key}: '{raw}' is not a valid integer.")
-                return
-            if not (meta["min"] <= val <= meta["max"]):
-                messagebox.showerror(
-                    APP_NAME,
-                    f"{key}: {val} is outside the safe range {meta['min']}\u2013{meta['max']}.",
-                )
-                return
-            to_apply[key] = val
-
-        if not to_apply:
-            self.advanced_status.config(text="Nothing to apply.", fg="#777")
-            return
-
-        # Apply kern.ipc.maxsockbuf first so larger buffer ceilings succeed.
-        if "kern.ipc.maxsockbuf" in to_apply:
-            ordered = {"kern.ipc.maxsockbuf": to_apply["kern.ipc.maxsockbuf"]}
-            for k, v in to_apply.items():
-                if k != "kern.ipc.maxsockbuf":
-                    ordered[k] = v
-            to_apply = ordered
-
-        all_ok, applied, failed, raw = apply_sysctl_values(to_apply)
-        if all_ok:
-            self.advanced_status.config(text=f"Applied: {', '.join(applied)}", fg="#0a7a0a")
-        elif applied:
-            self.advanced_status.config(
-                text=f"Applied: {', '.join(applied)}\nFailed: {', '.join(failed)}", fg="#a36a00"
-            )
-        else:
-            self.advanced_status.config(text=f"Failed: {raw}", fg="#a30000")
-        self.refresh_overview()
+    def __init__(self, snapshot_manager=None):
+        self.snapshots = snapshot_manager or SnapshotManager()
+        self.baseline_benchmark = None
+        self._lock = threading.Lock()
+        self._gw_cache = (0.0, None, None)  # (monotonic_ts, gw_ip, gw_iface)
 
     # ------------------------------------------------------------------ #
-    # Diagnostics
+    # State & Inspection
     # ------------------------------------------------------------------ #
-    def _build_diagnostics(self):
-        f = self.tab_diag
-        tk.Label(
-            f, text="Run these before assuming TCP tuning is the fix \u2014 they "
-                    "separate a real TCP-stack limit from Wi‑Fi, DNS, packet loss, or "
-                    "server-side bottlenecks. Each check parses the CLI output for "
-                    "misconfigurations and bottlenecks before showing the raw output.",
-            wraplength=740, justify="left", fg="#444"
-        ).pack(anchor="w", padx=10, pady=(10, 6))
+    def get_persistence_status(self):
+        if os.path.exists(LAUNCH_DAEMON_PATH):
+            ok, out, _ = run(["launchctl", "list", LAUNCH_DAEMON_LABEL], timeout=4)
+            return {"installed": True, "legacy": False, "path": LAUNCH_DAEMON_PATH, "detail": out if ok else ""}
+        if os.path.exists(LEGACY_LAUNCH_DAEMON_PATH):
+            ok, out, _ = run(["launchctl", "list", LEGACY_LAUNCH_DAEMON_LABEL], timeout=4)
+            return {"installed": True, "legacy": True, "path": LEGACY_LAUNCH_DAEMON_PATH, "detail": out if ok else ""}
+        return {"installed": False, "legacy": False, "path": LAUNCH_DAEMON_PATH, "detail": ""}
 
-        btns_row1 = ttk.Frame(f)
-        btns_row1.pack(fill="x", padx=10, pady=(2, 2))
-        btn_specs_r1 = [
-            ("Wi-Fi link info", self.diag_wifi),
-            ("Network Quality Test", self.diag_networkquality),
-            ("Interface + MTU", self.diag_ifconfig),
-            ("DNS latency", self.diag_dns),
-            ("Gateway + Ping", self.diag_ping),
+    def list_services_with_details(self):
+        with ThreadPoolExecutor(max_workers=3) as pre_pool:
+            f_order = pre_pool.submit(run, ["networksetup", "-listnetworkserviceorder"], 8)
+            f_if = pre_pool.submit(run, ["ifconfig"], 6)
+            f_gw = pre_pool.submit(self._get_cached_gateway, 10.0)
+            ok, out, _ = f_order.result()
+            _, if_out, _ = f_if.result()
+            _, gw_iface = f_gw.result()
+
+        enabled = [s for s in parse_network_services(out) if s["enabled"]] if ok else []
+        if not enabled:
+            return []
+
+        active_devs = _active_devices_from_ifconfig(if_out)
+
+        def inspect_one(svc):
+            name = svc["name"]
+            dev = svc["device"]
+            _, dns_out, _ = run(["networksetup", "-getdnsservers", name], timeout=4)
+            _, mtu_out, _ = run(["networksetup", "-getMTU", name], timeout=4)
+            dns_list = _parse_dns_servers_list(dns_out)
+            dns_disp = "DHCP automatic" if dns_list == ["Empty"] else ", ".join(dns_list[:3])
+            mtu_int = _parse_mtu_int(mtu_out)
+            is_active = bool(dev and dev in active_devs)
+            is_primary = bool(dev and gw_iface and dev == gw_iface)
+            if mtu_int and mtu_int > 0:
+                mtu_disp = f"{mtu_int} bytes"
+            elif not is_active and dev:
+                mtu_disp = "Inactive (unplugged)"
+            else:
+                mtu_disp = mtu_out.strip() or "Standard (1500)"
+            return {
+                **svc,
+                "active": is_active,
+                "primary": is_primary,
+                "dns": dns_disp,
+                "dns_raw_list": dns_list,
+                "mtu": mtu_disp,
+                "mtu_int": mtu_int if (mtu_int and mtu_int >= 576) else None,
+            }
+
+        with ThreadPoolExecutor(max_workers=min(6, len(enabled))) as pool:
+            return list(pool.map(inspect_one, enabled))
+
+    def get_full_state(self):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_sys = pool.submit(read_all_tcp_sysctls)
+            f_svc = pool.submit(self.list_services_with_details)
+            f_per = pool.submit(self.get_persistence_status)
+            sysctls = f_sys.result()
+            services = f_svc.result()
+            persistence = f_per.result()
+
+        baseline_findings = [
+            {"key": k, "value": v}
+            for k, v in format_benchmark_findings(self.baseline_benchmark)
         ]
-        for label, cmd_fn in btn_specs_r1:
-            b = ttk.Button(btns_row1, text=label, command=cmd_fn)
-            b.pack(side="left", padx=3)
-            self._diag_buttons.append(b)
 
-        btns_row2 = ttk.Frame(f)
-        btns_row2.pack(fill="x", padx=10, pady=(2, 2))
-        btn_specs_r2 = [
-            ("TCP + Socket Stats", self.diag_tcp_stats),
-            ("Path MTU Discovery", self.diag_pmtud),
-            ("Service Order + Proxies", self.diag_services),
-            ("Run All Checks", self.diag_all),
-        ]
-        for label, cmd_fn in btn_specs_r2:
-            b = ttk.Button(btns_row2, text=label, command=cmd_fn)
-            b.pack(side="left", padx=3)
-            self._diag_buttons.append(b)
+        return {
+            "app_version": APP_VERSION,
+            "is_macos": is_macos(),
+            "platform_version": platform.mac_ver()[0] or platform.release(),
+            "tcp_keys": TCP_KEYS,
+            "presets": PRESETS,
+            "macos_defaults": MACOS_DEFAULTS,
+            "sysctls": sysctls,
+            "services": services,
+            "persistence": persistence,
+            "snapshot": self.snapshots.summary(),
+            "baseline_findings": baseline_findings,
+        }
 
-        btns_row3 = ttk.Frame(f)
-        btns_row3.pack(fill="x", padx=10, pady=(2, 4))
-        b_base = ttk.Button(btns_row3, text="Save Baseline Benchmark", command=self.diag_save_baseline)
-        b_base.pack(side="left", padx=3)
-        self._diag_buttons.append(b_base)
+    def _capture_snapshot_before_change(self, reason):
+        sysctls = read_all_tcp_sysctls()
+        services = self.list_services_with_details()
+        return self.snapshots.save(reason=reason, sysctls=sysctls, services_detail=services)
 
-        b_cmp = ttk.Button(btns_row3, text="Compare to Baseline", command=self.diag_compare_baseline)
-        b_cmp.pack(side="left", padx=3)
-        self._diag_buttons.append(b_cmp)
+    # ------------------------------------------------------------------ #
+    # Fast Path Probe & Live 2s Pulse
+    # ------------------------------------------------------------------ #
+    def _get_cached_gateway(self, max_age=15.0):
+        now = time.monotonic()
+        ts, gw_ip, gw_iface = self._gw_cache
+        if gw_ip and (now - ts) < max_age:
+            return gw_ip, gw_iface
+        ok, out, _ = run(["route", "-n", "get", "default"], timeout=3)
+        gw_ip, gw_iface = extract_default_gateway(out) if ok else (None, None)
+        self._gw_cache = (now, gw_ip, gw_iface)
+        return gw_ip, gw_iface
 
-        self.show_raw_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            btns_row3,
-            text="Show raw CLI output",
-            variable=self.show_raw_var,
-            command=self._rerender_diag_history,
-        ).pack(side="left", padx=10)
+    def pulse(self):
+        """Lightweight concurrent 1-packet ICMP sample for the 2-second waveform monitor."""
+        gw_ip, gw_iface = self._get_cached_gateway()
 
-        self.diag_status_lbl = tk.Label(btns_row3, text="", fg="#0055aa")
-        self.diag_status_lbl.pack(side="left", padx=6)
+        def ping_gw():
+            if not gw_ip:
+                return None
+            ping_bin = "ping6" if ":" in gw_ip else "ping"
+            args = [ping_bin, "-c", "1", gw_ip] if ping_bin == "ping6" else ["ping", "-c", "1", "-W", "1000", gw_ip]
+            ok, out, _ = run(args, timeout=2)
+            return _parse_single_ping_rtt(out) if ok else None
 
-        b_clear = ttk.Button(btns_row3, text="Clear", command=self.diag_clear)
-        b_clear.pack(side="right", padx=3)
-        self._diag_buttons.append(b_clear)
+        def ping_inet():
+            ok, out, _ = run(["ping", "-c", "1", "-W", "1000", "1.1.1.1"], timeout=2)
+            return _parse_single_ping_rtt(out) if ok else None
 
-        self.diag_text = scrolledtext.ScrolledText(f, height=22, font=("Menlo", 11), state="disabled")
-        self.diag_text.pack(fill="both", expand=True, padx=10, pady=6)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_gw = pool.submit(ping_gw)
+            f_in = pool.submit(ping_inet)
+            return {
+                "gw_ip": gw_ip,
+                "gw_iface": gw_iface,
+                "gw_ms": f_gw.result(),
+                "inet_ms": f_in.result(),
+            }
 
-        # Configure style tags for diagnostic reporting
-        self.diag_text.tag_configure("divider", foreground="#888888")
-        self.diag_text.tag_configure("diag_title", font=("Menlo", 11, "bold"), foreground="#0044aa")
-        self.diag_text.tag_configure("section_head", font=("Menlo", 11, "bold"))
-        self.diag_text.tag_configure("status_ok", font=("Menlo", 11, "bold"), foreground="#0a7a0a")
-        self.diag_text.tag_configure("status_warning", font=("Menlo", 11, "bold"), foreground="#a36a00")
-        self.diag_text.tag_configure("status_error", font=("Menlo", 11, "bold"), foreground="#a30000")
-        self.diag_text.tag_configure("status_info", font=("Menlo", 11, "bold"), foreground="#0055aa")
-        self.diag_text.tag_configure("finding_key", font=("Menlo", 11, "bold"))
-        self.diag_text.tag_configure("finding_val", font=("Menlo", 11))
-        self.diag_text.tag_configure("issue_warn", font=("Menlo", 11), foreground="#a36a00")
-        self.diag_text.tag_configure("issue_err", font=("Menlo", 11, "bold"), foreground="#a30000")
-        self.diag_text.tag_configure("issue_info", font=("Menlo", 11), foreground="#0055aa")
-        self.diag_text.tag_configure("rec", font=("Menlo", 11), foreground="#007788")
-        self.diag_text.tag_configure("raw_hdr", font=("Menlo", 10, "bold"), foreground="#555555")
-        self.diag_text.tag_configure("raw_body", font=("Menlo", 10))
+    def probe_path(self):
+        """Fast (~350 ms) parallel 4-hop probe for the Overview Network Path strip."""
+        gw_ip, gw_iface = self._get_cached_gateway(max_age=0.0)
 
-    def _insert_diag_report_into_widget(self, report, cmd=""):
-        """Insert a single DiagnosticReport into `self.diag_text`."""
-        include_raw = self.show_raw_var.get()
-        self.diag_text.config(state="normal")
-        self.diag_text.insert(tk.END, "=" * 76 + "\n", "divider")
-        self.diag_text.insert(tk.END, f"  DIAGNOSTIC REPORT: {report.title.upper()}\n", "diag_title")
-        self.diag_text.insert(tk.END, "=" * 76 + "\n", "divider")
+        def probe_link():
+            iface = gw_iface or "en0"
+            ok, out, _ = run(["ifconfig", iface], timeout=3)
+            if not ok:
+                return {"headline": iface, "detail": "No active route", "status": "WARNING"}
+            m_ip = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)", out)
+            m_mtu = re.search(r"\bmtu\s+(\d+)", out)
+            m_media = re.search(r"media:\s*([^\n\r]+)", out)
+            ip_str = m_ip.group(1) if m_ip else "IPv6 / link"
+            mtu_str = f"MTU {m_mtu.group(1)}" if m_mtu else ""
+            media = m_media.group(1).strip() if m_media else ""
+            status = "OK"
+            if ip_str.startswith("169.254.") or "half-duplex" in media.lower():
+                status = "ERROR"
+            elif "100basetx" in media.lower() or (m_mtu and int(m_mtu.group(1)) < 1500):
+                status = "WARNING"
+            return {
+                "headline": iface,
+                "detail": " · ".join(x for x in [ip_str, mtu_str] if x),
+                "status": status,
+            }
 
-        status_tag = f"status_{report.status.lower()}"
-        if status_tag not in ("status_ok", "status_warning", "status_error", "status_info"):
-            status_tag = "status_info"
-        self.diag_text.insert(tk.END, "Status: ", "section_head")
-        self.diag_text.insert(tk.END, f"[{report.status}] {report.summary}\n\n", status_tag)
+        def probe_gw():
+            if not gw_ip:
+                return {"ip": None, "rtt_ms": None, "detail": "No default gateway", "status": "ERROR"}
+            ping_bin = "ping6" if ":" in gw_ip else "ping"
+            cmd = [ping_bin, "-c", "2", "-i", "0.15", gw_ip]
+            ok, out, _ = run(cmd, timeout=3)
+            rtt = _parse_single_ping_rtt(out) if ok else None
+            status = "OK" if (rtt is not None and rtt < 20.0) else ("WARNING" if rtt is not None else "WARNING")
+            return {
+                "ip": gw_ip,
+                "rtt_ms": rtt,
+                "detail": gw_ip,
+                "status": status,
+            }
 
-        if report.findings:
-            self.diag_text.insert(tk.END, "Key Findings:\n", "section_head")
-            for k, v in report.findings:
-                self.diag_text.insert(tk.END, f"  • {k:22s}: ", "finding_key")
-                self.diag_text.insert(tk.END, f"{v}\n", "finding_val")
-            self.diag_text.insert(tk.END, "\n")
+        def probe_inet():
+            ok, out, _ = run(["ping", "-c", "2", "-i", "0.15", "1.1.1.1"], timeout=3)
+            rtt = _parse_single_ping_rtt(out) if ok else None
+            status = "OK" if (rtt is not None and rtt < 80.0) else ("WARNING" if rtt is not None else "ERROR")
+            return {
+                "rtt_ms": rtt,
+                "detail": "Cloudflare 1.1.1.1",
+                "status": status,
+            }
 
-        self.diag_text.insert(tk.END, "Issues & Misconfigurations:\n", "section_head")
-        if report.issues:
-            for sev, desc in report.issues:
-                icon = "❌" if sev == "ERROR" else ("⚠️" if sev == "WARNING" else "ℹ️")
-                tag = "issue_err" if sev == "ERROR" else ("issue_warn" if sev == "WARNING" else "issue_info")
-                self.diag_text.insert(tk.END, f"  {icon} [{sev}] ", tag)
-                self.diag_text.insert(tk.END, f"{desc}\n")
-        else:
-            self.diag_text.insert(tk.END, "  ✓ No misconfigurations or bottlenecks detected.\n", "status_ok")
-        self.diag_text.insert(tk.END, "\n")
+        def probe_dns():
+            if shutil.which("dig"):
+                t0 = time.monotonic()
+                ok, out, err = run(["dig", "+tries=1", "+time=2", "example.com"], timeout=4)
+                elapsed = (time.monotonic() - t0) * 1000.0
+                rep = parse_dns_output(ok, out, err, elapsed_ms=elapsed)
+            else:
+                t0 = time.monotonic()
+                ok, out, err = run(["nslookup", "example.com"], timeout=4)
+                elapsed = (time.monotonic() - t0) * 1000.0
+                rep = parse_dns_output(ok, out, err, elapsed_ms=elapsed)
+            qms = rep.meta.get("query_time_ms")
+            srv = rep.meta.get("dns_server") or "System resolver"
+            return {
+                "ms": qms,
+                "detail": srv.split("#", 1)[0].split("%", 1)[0],
+                "status": rep.status if rep.status in ("OK", "WARNING", "ERROR") else "OK",
+            }
 
-        if report.recommendations:
-            self.diag_text.insert(tk.END, "Actionable Recommendations:\n", "section_head")
-            for rec in report.recommendations:
-                self.diag_text.insert(tk.END, "  → ", "rec")
-                self.diag_text.insert(tk.END, f"{rec}\n", "rec")
-            self.diag_text.insert(tk.END, "\n")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_link = pool.submit(probe_link)
+            f_gw = pool.submit(probe_gw)
+            f_inet = pool.submit(probe_inet)
+            f_dns = pool.submit(probe_dns)
+            return {
+                "link": f_link.result(),
+                "gateway": f_gw.result(),
+                "internet": f_inet.result(),
+                "dns": f_dns.result(),
+            }
 
-        if include_raw:
-            cmd_label = f" ({cmd})" if cmd else ""
-            self.diag_text.insert(tk.END, "-" * 76 + "\n", "divider")
-            self.diag_text.insert(tk.END, f"RAW CLI OUTPUT{cmd_label}\n", "raw_hdr")
-            self.diag_text.insert(tk.END, "-" * 76 + "\n", "divider")
-            raw_body = report.raw.strip() if report.raw.strip() else "(no output)"
-            self.diag_text.insert(tk.END, f"{raw_body}\n", "raw_body")
-        self.diag_text.insert(tk.END, "=" * 76 + "\n\n", "divider")
-        self.diag_text.see(tk.END)
-        self.diag_text.config(state="disabled")
-
-    def _diag_write_report(self, report, cmd=""):
-        self._diag_history.append((report, cmd))
-        self._insert_diag_report_into_widget(report, cmd=cmd)
-
-    def _rerender_diag_history(self):
-        self.diag_text.config(state="normal")
-        self.diag_text.delete("1.0", tk.END)
-        self.diag_text.config(state="disabled")
-        for report, cmd in self._diag_history:
-            self._insert_diag_report_into_widget(report, cmd=cmd)
-
-    def _set_diag_busy(self, busy, status_text=""):
-        self._diag_running = busy
-        btn_state = "disabled" if busy else "normal"
-        for b in self._diag_buttons:
-            b.config(state=btn_state)
-        self.diag_status_lbl.config(text=status_text)
-
-    def _poll_diag_queue(self):
-        """Drain diagnostic results queued by background worker threads on the UI thread."""
-        done = False
-        while True:
-            try:
-                item = self._diag_queue.get_nowait()
-            except queue.Empty:
-                break
-            kind = item[0]
-            if kind == "report":
-                _, report, cmd = item
-                self._diag_write_report(report, cmd=cmd)
-            elif kind == "status":
-                _, msg = item
-                self.diag_status_lbl.config(text=msg)
-            elif kind == "done":
-                done = True
-        if done:
-            self._set_diag_busy(False, "")
-        elif self._diag_running:
-            self.root.after(50, self._poll_diag_queue)
-
-    def _run_diag_async(self, status_text, worker_fn):
-        """Run diagnostic collection off the main thread so the UI stays responsive."""
-        if self._diag_running:
-            return
-        while not self._diag_queue.empty():
-            try:
-                self._diag_queue.get_nowait()
-            except queue.Empty:
-                break
-
-        self._set_diag_busy(True, status_text)
-        self.root.after(50, self._poll_diag_queue)
-
-        def emit(report, cmd=""):
-            self._diag_queue.put(("report", report, cmd))
-
-        def update_status(msg):
-            self._diag_queue.put(("status", msg))
-
-        def target():
-            try:
-                worker_fn(emit, update_status)
-            except Exception as e:
-                from diagnostics import DiagnosticReport
-                err_rep = DiagnosticReport(
-                    title="Diagnostic Error",
-                    status="ERROR",
-                    summary=f"Unexpected error: {e}",
-                    issues=[("ERROR", str(e))],
-                    raw=str(e),
-                )
-                emit(err_rep, "")
-            finally:
-                self._diag_queue.put(("done",))
-
-        threading.Thread(target=target, daemon=True).start()
-
-    # --- Diagnostic Collectors (safe to call on worker thread or synchronously) ---
-    def _collect_wifi(self):
-        airport = (
-            "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/"
-            "Current/Resources/airport"
-        )
-        if os.path.exists(airport):
-            cmd = f"{airport} -I"
-            ok, out, err = run([airport, "-I"])
+    # ------------------------------------------------------------------ #
+    # Parallelized Diagnostic Collectors
+    # ------------------------------------------------------------------ #
+    def collect_wifi(self, sysctls=None):
+        if os.path.exists(AIRPORT_BIN):
+            cmd = f"{AIRPORT_BIN} -I"
+            ok, out, err = run([AIRPORT_BIN, "-I"], timeout=10)
         else:
             cmd = "system_profiler SPAirPortDataType"
-            ok, out, err = run(["system_profiler", "SPAirPortDataType"])
-        sysctls = read_all_tcp_sysctls()
-        return parse_wifi_output(ok, out, err, cmd=cmd, sysctls=sysctls), cmd
+            ok, out, err = run(["system_profiler", "SPAirPortDataType"], timeout=15)
+        live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
+        return parse_wifi_output(ok, out, err, cmd=cmd, sysctls=live_sys), cmd
 
-    def _collect_networkquality(self):
+    def collect_networkquality(self, sysctls=None):
         cmd = "networkQuality -v"
         ok, out, err = run(["networkQuality", "-v"], timeout=60)
-        sysctls = read_all_tcp_sysctls()
-        return parse_networkquality_output(ok, out, err, cmd=cmd, sysctls=sysctls), cmd
+        live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
+        return parse_networkquality_output(ok, out, err, cmd=cmd, sysctls=live_sys), cmd
 
-    def _collect_ifconfig(self):
+    def collect_ifconfig(self, sysctls=None, ifconfig_res=None):
         cmd = "ifconfig"
-        ok, out, err = run(["ifconfig"])
-        sysctls = read_all_tcp_sysctls()
-        return parse_ifconfig_output(ok, out, err, cmd=cmd, sysctls=sysctls), cmd
+        ok, out, err = ifconfig_res if ifconfig_res is not None else run(["ifconfig"], timeout=8)
+        live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
+        return parse_ifconfig_output(ok, out, err, cmd=cmd, sysctls=live_sys), cmd
 
-    def _collect_dns(self):
+    def collect_dns(self, sysctls=None):
         has_dig = shutil.which("dig") is not None
-        if has_dig:
-            cmd = "dig +tries=1 +time=3 example.com"
+
+        def run_primary():
+            if has_dig:
+                c = "dig +tries=1 +time=3 example.com"
+                t0 = time.monotonic()
+                ok, out, err = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=6)
+                return c, ok, out, err, (time.monotonic() - t0) * 1000.0
+            c = "nslookup example.com"
             t0 = time.monotonic()
-            ok, out, err = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=8)
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-        else:
-            cmd = "nslookup example.com"
-            t0 = time.monotonic()
-            ok, out, err = run(["nslookup", "example.com"], timeout=8)
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-        comp_ok, comp_out = False, None
-        if has_dig:
-            comp_ok, comp_out, _ = run(["dig", "+tries=1", "+time=3", "@1.1.1.1", "example.com"], timeout=5)
-        sc_ok, sc_out, _ = run(["scutil", "--dns"], timeout=5)
+            ok, out, err = run(["nslookup", "example.com"], timeout=6)
+            return c, ok, out, err, (time.monotonic() - t0) * 1000.0
+
+        def run_comp():
+            if not has_dig:
+                return False, None
+            c_ok, c_out, _ = run(["dig", "+tries=1", "+time=3", "@1.1.1.1", "example.com"], timeout=5)
+            return c_ok, (c_out if c_ok else None)
+
+        def run_scutil():
+            s_ok, s_out, _ = run(["scutil", "--dns"], timeout=5)
+            return s_out if s_ok else None
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_pri = pool.submit(run_primary)
+            f_cmp = pool.submit(run_comp)
+            f_scu = pool.submit(run_scutil)
+            cmd, ok, out, err, elapsed_ms = f_pri.result()
+            comp_ok, comp_out = f_cmp.result()
+            scutil_out = f_scu.result()
+
         report = parse_dns_output(
             ok,
             out,
@@ -703,91 +772,255 @@ class TCPOptimizerApp:
             cmd=cmd,
             elapsed_ms=elapsed_ms,
             comparison_ok=comp_ok,
-            comparison_out=comp_out if comp_ok else None,
-            scutil_out=sc_out if sc_ok else None,
+            comparison_out=comp_out,
+            scutil_out=scutil_out,
         )
         return report, cmd
 
-    def _collect_ping(self):
-        route_ok, route_out, _ = run(["route", "-n", "get", "default"], timeout=5)
-        gw_ip, gw_iface = extract_default_gateway(route_out) if route_ok else (None, None)
-        if gw_ip:
-            ping_bin = "ping6" if ":" in gw_ip else "ping"
-            gw_ok, gw_out, gw_err = run([ping_bin, "-c", "6", "-i", "0.2", gw_ip], timeout=10)
-        else:
-            gw_ok, gw_out, gw_err = False, "", "No default gateway"
+    def collect_ping(self, sysctls=None):
+        gw_ip, gw_iface = self._get_cached_gateway(max_age=5.0)
         inet_target = "1.1.1.1"
-        inet_ok, inet_out, inet_err = run(["ping", "-c", "6", "-i", "0.2", inet_target], timeout=10)
+
+        def run_gw():
+            if not gw_ip:
+                return False, "", "No default gateway"
+            ping_bin = "ping6" if ":" in gw_ip else "ping"
+            return run([ping_bin, "-c", "5", "-i", "0.2", gw_ip], timeout=8)
+
+        def run_inet():
+            return run(["ping", "-c", "5", "-i", "0.2", inet_target], timeout=8)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_gw = pool.submit(run_gw)
+            f_in = pool.submit(run_inet)
+            gw_ok, gw_out, gw_err = f_gw.result()
+            inet_ok, inet_out, inet_err = f_in.result()
+
         report = parse_ping_output(
-            gw_ip, gw_iface, gw_ok, gw_out, gw_err,
-            inet_ok, inet_out, inet_err, inet_target=inet_target,
+            gw_ip,
+            gw_iface,
+            gw_ok,
+            gw_out,
+            gw_err,
+            inet_ok,
+            inet_out,
+            inet_err,
+            inet_target=inet_target,
         )
-        cmd = f"{'ping6' if gw_ip and ':' in gw_ip else 'ping'} -c 6 {gw_ip or '<none>'} ; ping -c 6 {inet_target}"
+        gw_bin = "ping6" if gw_ip and ":" in gw_ip else "ping"
+        cmd = f"{gw_bin} -c 5 {gw_ip or '<none>'} ; ping -c 5 {inet_target}"
         return report, cmd
 
-    def _collect_tcp_stats(self):
-        in_ok, in_out, in_err = run(["netstat", "-in"], timeout=10)
-        s_ok, s_out, s_err = run(["netstat", "-s", "-p", "tcp"], timeout=10)
-        anv_ok, anv_out, anv_err = run(["netstat", "-anv", "-p", "tcp"], timeout=10)
-        sysctls = read_all_tcp_sysctls()
+    def collect_tcp_stats(self, sysctls=None):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_in = pool.submit(run, ["netstat", "-in"], 8)
+            f_s = pool.submit(run, ["netstat", "-s", "-p", "tcp"], 8)
+            f_anv = pool.submit(run, ["netstat", "-anv", "-p", "tcp"], 8)
+            in_ok, in_out, in_err = f_in.result()
+            s_ok, s_out, s_err = f_s.result()
+            anv_ok, anv_out, anv_err = f_anv.result()
+
+        live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
         report = parse_tcp_stats_output(
-            in_ok, in_out, in_err,
-            s_ok, s_out, s_err,
-            anv_ok, anv_out, anv_err,
-            sysctls=sysctls,
+            in_ok,
+            in_out,
+            in_err,
+            s_ok,
+            s_out,
+            s_err,
+            anv_ok,
+            anv_out,
+            anv_err,
+            sysctls=live_sys,
         )
         return report, "netstat -in ; netstat -s -p tcp ; netstat -anv -p tcp"
 
-    def _collect_pmtud(self):
+    def collect_pmtud(self, sysctls=None):
         target = "1.1.1.1"
         probes = []
-        # Fast path: test standard 1500 MTU (1472 payload + 28 IP/ICMP header)
-        ok, out, err = run(["ping", "-D", "-c", "1", "-W", "1500", "-s", "1472", target], timeout=5)
+        ok, out, err = run(["ping", "-D", "-c", "1", "-W", "1200", "-s", "1472", target], timeout=4)
         probes.append((1472, ok, out, err))
         if not ok:
-            # Binary search between 548 (MTU 576) and 1471
             lo, hi = 548, 1471
             while lo <= hi:
                 mid = (lo + hi) // 2
                 p_ok, p_out, p_err = run(
-                    ["ping", "-D", "-c", "1", "-W", "1200", "-s", str(mid), target],
-                    timeout=5,
+                    ["ping", "-D", "-c", "1", "-W", "1000", "-s", str(mid), target],
+                    timeout=4,
                 )
                 probes.append((mid, p_ok, p_out, p_err))
                 if p_ok:
                     lo = mid + 1
                 else:
                     hi = mid - 1
-        sysctls = read_all_tcp_sysctls()
-        report = parse_pmtud_output(probes, target=target, sysctls=sysctls)
+        live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
+        report = parse_pmtud_output(probes, target=target, sysctls=live_sys)
         return report, f"ping -D -c 1 -s <size> {target}"
 
-    def _collect_services(self):
-        ok, out, err = run(["networksetup", "-listnetworkserviceorder"], timeout=10)
-        _, if_out, _ = run(["ifconfig"], timeout=10)
-        _, proxy_out, _ = run(["scutil", "--proxy"], timeout=5)
-        _, nc_out, _ = run(["scutil", "--nc", "list"], timeout=5)
+    def collect_services(self, sysctls=None, ifconfig_res=None):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_svc = pool.submit(run, ["networksetup", "-listnetworkserviceorder"], 8)
+            f_if = pool.submit(run, ["ifconfig"], 8) if ifconfig_res is None else None
+            f_prx = pool.submit(run, ["scutil", "--proxy"], 5)
+            f_nc = pool.submit(run, ["scutil", "--nc", "list"], 5)
+
+            ok, out, err = f_svc.result()
+            _, if_out, _ = ifconfig_res if ifconfig_res is not None else f_if.result()
+            _, proxy_out, _ = f_prx.result()
+            _, nc_out, _ = f_nc.result()
+
         report = parse_service_order_output(
-            ok, out, err,
+            ok,
+            out,
+            err,
             ifconfig_out=if_out,
             proxy_out=proxy_out,
             nc_out=nc_out,
         )
         return report, "networksetup -listnetworkserviceorder ; scutil --proxy ; scutil --nc list"
 
-    def _collect_benchmark_suite(self):
-        """Run DNS, gateway/internet ping, and networkQuality to capture benchmark metrics."""
-        t0 = time.monotonic()
-        dns_ok, dns_out, _ = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=8)
-        dns_ms = (time.monotonic() - t0) * 1000.0
+    def run_check_by_name(self, name):
+        dispatch = {
+            "wifi": self.collect_wifi,
+            "ifconfig": self.collect_ifconfig,
+            "services": self.collect_services,
+            "dns": self.collect_dns,
+            "ping": self.collect_ping,
+            "pmtud": self.collect_pmtud,
+            "tcp_stats": self.collect_tcp_stats,
+            "networkquality": self.collect_networkquality,
+        }
+        if name not in dispatch:
+            raise ValueError(f"Unknown diagnostic check: {name}")
+        rep, cmd = dispatch[name]()
+        return rep.to_dict(cmd=cmd)
 
-        route_ok, route_out, _ = run(["route", "-n", "get", "default"], timeout=5)
-        gw_ip, _ = extract_default_gateway(route_out) if route_ok else (None, None)
-        gw_ok, gw_out = False, ""
-        if gw_ip:
+    def stream_all_checks(self, include_networkquality=True):
+        """
+        Generator yielding streaming event dicts:
+        - Phase 1: Single batch `sysctl` + shared `ifconfig`, then 7 fast checks
+          concurrently so they complete in ~1.5–2.5s without saturating the link.
+        - Phase 2: `networkQuality -v` afterward so throughput saturation never
+          skews ping/DNS latency measurements.
+        """
+        total = 8 if include_networkquality else 7
+        yield {
+            "type": "status",
+            "message": f"Running parallel link, DNS, ping, and MTU checks (0/{total})...",
+            "total": total,
+        }
+
+        sysctls = read_all_tcp_sysctls()
+        ifconfig_res = run(["ifconfig"], timeout=8)
+
+        fast_jobs = {
+            "ifconfig": lambda: self.collect_ifconfig(sysctls=sysctls, ifconfig_res=ifconfig_res),
+            "services": lambda: self.collect_services(sysctls=sysctls, ifconfig_res=ifconfig_res),
+            "dns": lambda: self.collect_dns(sysctls=sysctls),
+            "ping": lambda: self.collect_ping(sysctls=sysctls),
+            "pmtud": lambda: self.collect_pmtud(sysctls=sysctls),
+            "tcp_stats": lambda: self.collect_tcp_stats(sysctls=sysctls),
+            "wifi": lambda: self.collect_wifi(sysctls=sysctls),
+        }
+
+        collected = {}
+        with ThreadPoolExecutor(max_workers=len(fast_jobs)) as pool:
+            fut_map = {pool.submit(fn): key for key, fn in fast_jobs.items()}
+            for fut in as_completed(fut_map):
+                key = fut_map[fut]
+                try:
+                    rep, cmd = fut.result()
+                except Exception as exc:
+                    rep = DiagnosticReport(
+                        title=f"Check Error ({key})",
+                        status="ERROR",
+                        summary=str(exc),
+                        issues=[("ERROR", str(exc))],
+                        raw=str(exc),
+                    )
+                    cmd = key
+                collected[key] = rep
+                yield {"type": "report", "report": rep.to_dict(cmd=cmd)}
+
+        # Update Overview path strip from the freshly collected reports
+        wifi_meta = collected.get("wifi").meta if "wifi" in collected else {}
+        ping_meta = collected.get("ping").meta if "ping" in collected else {}
+        dns_meta = collected.get("dns").meta if "dns" in collected else {}
+        gw_stats = ping_meta.get("gw_stats") or {}
+        inet_stats = ping_meta.get("inet_stats") or {}
+
+        link_headline = wifi_meta.get("band") or ping_meta.get("gw_iface") or "Active"
+        link_detail_parts = [p for p in [wifi_meta.get("ssid"), wifi_meta.get("phy_mode")] if p and p != "<redacted>"]
+        yield {
+            "type": "hop",
+            "hop": {
+                "link": {
+                    "headline": link_headline,
+                    "detail": " · ".join(link_detail_parts) if link_detail_parts else "Primary interface",
+                    "status": collected["wifi"].status if "wifi" in collected and collected["wifi"].status != "INFO" else "OK",
+                },
+                "gateway": {
+                    "ip": ping_meta.get("gw_ip"),
+                    "rtt_ms": gw_stats.get("avg"),
+                    "detail": ping_meta.get("gw_ip") or "Default gateway",
+                    "status": collected["ping"].status if "ping" in collected else "OK",
+                },
+                "internet": {
+                    "rtt_ms": inet_stats.get("avg"),
+                    "detail": ping_meta.get("inet_target", "1.1.1.1"),
+                    "status": "OK" if (inet_stats.get("loss") == 0.0) else "WARNING",
+                },
+                "dns": {
+                    "ms": dns_meta.get("query_time_ms"),
+                    "detail": (dns_meta.get("dns_server") or "System resolver").split("#", 1)[0].split("%", 1)[0],
+                    "status": collected["dns"].status if "dns" in collected else "OK",
+                },
+            },
+        }
+
+        if include_networkquality:
+            yield {
+                "type": "status",
+                "message": "Running networkQuality throughput & responsiveness test (8/8, ~20–30s)...",
+                "total": total,
+            }
+            nq_rep, nq_cmd = self.collect_networkquality(sysctls=sysctls)
+            yield {"type": "report", "report": nq_rep.to_dict(cmd=nq_cmd)}
+
+    # ------------------------------------------------------------------ #
+    # Benchmark Suite
+    # ------------------------------------------------------------------ #
+    def collect_benchmark_suite(self):
+        """Measure DNS + Ping in parallel first, then `networkQuality -v`."""
+        gw_ip, _ = self._get_cached_gateway(max_age=5.0)
+        has_dig = shutil.which("dig") is not None
+
+        def run_dns():
+            t0 = time.monotonic()
+            if has_dig:
+                ok, out, _ = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=6)
+            else:
+                ok, out, _ = run(["nslookup", "example.com"], timeout=6)
+            return ok, out, (time.monotonic() - t0) * 1000.0
+
+        def run_gw():
+            if not gw_ip:
+                return False, ""
             ping_bin = "ping6" if ":" in gw_ip else "ping"
-            gw_ok, gw_out, _ = run([ping_bin, "-c", "6", "-i", "0.2", gw_ip], timeout=10)
-        inet_ok, inet_out, _ = run(["ping", "-c", "6", "-i", "0.2", "1.1.1.1"], timeout=10)
+            ok, out, _ = run([ping_bin, "-c", "5", "-i", "0.2", gw_ip], timeout=8)
+            return ok, out
+
+        def run_inet():
+            ok, out, _ = run(["ping", "-c", "5", "-i", "0.2", "1.1.1.1"], timeout=8)
+            return ok, out
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_dns = pool.submit(run_dns)
+            f_gw = pool.submit(run_gw)
+            f_in = pool.submit(run_inet)
+            dns_ok, dns_out, dns_ms = f_dns.result()
+            gw_ok, gw_out = f_gw.result()
+            inet_ok, inet_out = f_in.result()
 
         nq_ok, nq_out, _ = run(["networkQuality", "-v"], timeout=60)
         return extract_benchmark_metrics(
@@ -802,356 +1035,211 @@ class TCPOptimizerApp:
             dns_elapsed_ms=dns_ms,
         )
 
-    # --- UI Diagnostic Button Handlers ---
-    def diag_wifi(self):
-        self._run_diag_async("Checking Wi-Fi link...", lambda emit, _: emit(*self._collect_wifi()))
-
-    def diag_networkquality(self):
-        self._run_diag_async(
-            "Running networkQuality (~20-30s)...",
-            lambda emit, _: emit(*self._collect_networkquality()),
+    def capture_baseline(self):
+        metrics = self.collect_benchmark_suite()
+        with self._lock:
+            self.baseline_benchmark = metrics
+        findings = format_benchmark_findings(metrics)
+        rep = DiagnosticReport(
+            title="Baseline Benchmark Saved",
+            status="OK" if metrics else "WARNING",
+            summary=(
+                "Baseline captured. Apply fixes or tuning profiles, then compare against baseline."
+                if metrics
+                else "No benchmark metrics could be captured."
+            ),
+            findings=findings,
+            raw=format_benchmark_raw(metrics, label="Baseline"),
         )
+        return rep
 
-    def diag_ifconfig(self):
-        self._run_diag_async("Checking interfaces + MTU...", lambda emit, _: emit(*self._collect_ifconfig()))
-
-    def diag_dns(self):
-        self._run_diag_async("Checking DNS latency & resolvers...", lambda emit, _: emit(*self._collect_dns()))
-
-    def diag_ping(self):
-        self._run_diag_async("Pinging gateway & 1.1.1.1...", lambda emit, _: emit(*self._collect_ping()))
-
-    def diag_tcp_stats(self):
-        self._run_diag_async("Collecting TCP & interface counters...", lambda emit, _: emit(*self._collect_tcp_stats()))
-
-    def diag_pmtud(self):
-        self._run_diag_async("Running Path MTU Discovery...", lambda emit, _: emit(*self._collect_pmtud()))
-
-    def diag_services(self):
-        self._run_diag_async("Checking service order & proxies...", lambda emit, _: emit(*self._collect_services()))
-
-    def diag_save_baseline(self):
-        def worker(emit, update_status):
-            from diagnostics import DiagnosticReport
-            update_status("Measuring baseline (ping, DNS, networkQuality)...")
-            metrics = self._collect_benchmark_suite()
-            self._baseline_benchmark = metrics
-            findings = [(k, f"{v:.2f}") for k, v in metrics.items()]
-            rep = DiagnosticReport(
-                title="Baseline Benchmark Saved",
-                status="OK" if metrics else "WARNING",
-                summary="Baseline saved. Apply fixes/presets, then click 'Compare to Baseline'." if metrics else "No benchmark metrics captured.",
-                findings=findings,
-                raw=str(metrics),
-            )
-            emit(rep, "baseline snapshot")
-
-        self._run_diag_async("Saving baseline benchmark...", worker)
-
-    def diag_compare_baseline(self):
-        if not self._baseline_benchmark:
-            messagebox.showinfo(
-                APP_NAME,
-                "Save a baseline benchmark first using 'Save Baseline Benchmark', then apply your changes and compare.",
-            )
-            return
-        baseline = dict(self._baseline_benchmark)
-
-        def worker(emit, update_status):
-            update_status("Measuring post-change metrics (ping, DNS, networkQuality)...")
-            after = self._collect_benchmark_suite()
-            rep = compare_benchmarks(baseline, after)
-            emit(rep, "before/after comparison")
-
-        self._run_diag_async("Comparing against baseline...", worker)
-
-    def diag_all(self):
-        def worker(emit, update_status):
-            steps = [
-                ("1/8 Checking Wi-Fi link...", self._collect_wifi),
-                ("2/8 Checking interfaces + MTU...", self._collect_ifconfig),
-                ("3/8 Checking service order & proxies...", self._collect_services),
-                ("4/8 Checking DNS latency...", self._collect_dns),
-                ("5/8 Pinging gateway & 1.1.1.1...", self._collect_ping),
-                ("6/8 Running Path MTU Discovery...", self._collect_pmtud),
-                ("7/8 Collecting TCP & socket stats...", self._collect_tcp_stats),
-                ("8/8 Running networkQuality (~20-30s)...", self._collect_networkquality),
-            ]
-            for label, fn in steps:
-                update_status(label)
-                emit(*fn())
-
-        self._run_diag_async("Running all diagnostic checks...", worker)
-
-    def diag_clear(self):
-        if self._diag_running:
-            return
-        self._diag_history.clear()
-        self.diag_text.config(state="normal")
-        self.diag_text.delete("1.0", tk.END)
-        self.diag_text.config(state="disabled")
+    def compare_to_baseline(self):
+        with self._lock:
+            baseline = dict(self.baseline_benchmark) if self.baseline_benchmark else None
+        if not baseline:
+            raise ValueError("Capture a baseline benchmark first before running comparison.")
+        after = self.collect_benchmark_suite()
+        return compare_benchmarks(baseline, after)
 
     # ------------------------------------------------------------------ #
-    # Quick Fixes (macOS-side DNS, MTU, DHCP, Service Order)
+    # Tuning, Quick Fixes & Persistence Actions
     # ------------------------------------------------------------------ #
-    def _build_quick_fixes(self):
-        f = self.tab_fixes
-        tk.Label(
-            f, text="Apply real macOS-level network fixes for issues found in Diagnostics "
-                    "(DNS resolvers, DNS cache flush, MTU alignment, DHCP renewal, and "
-                    "Ethernet vs. Wi-Fi service priority). Admin actions prompt via macOS.",
-            wraplength=740, justify="left", fg="#444"
-        ).pack(anchor="w", padx=10, pady=(10, 6))
+    def apply_preset(self, name):
+        if name not in PRESETS:
+            return False, f"Unknown profile: {name}"
+        target = PRESETS[name] if PRESETS[name] is not None else MACOS_DEFAULTS
+        current = read_all_tcp_sysctls()
+        diff = prepare_sysctl_diff(target, current_sysctls=current)
+        if not diff:
+            return True, f"All supported parameters in '{name}' are already active."
 
-        svc_row = ttk.Frame(f)
-        svc_row.pack(fill="x", padx=10, pady=4)
-        tk.Label(svc_row, text="Target network service:").pack(side="left")
-        self.fix_service_var = tk.StringVar(value="")
-        self.fix_service_menu = ttk.OptionMenu(svc_row, self.fix_service_var, "")
-        self.fix_service_menu.pack(side="left", padx=6)
-        ttk.Button(svc_row, text="Refresh", command=self.refresh_services).pack(side="left", padx=4)
-
-        self.fix_info_lbl = tk.Label(f, text="", justify="left", fg="#333", font=("Menlo", 10))
-        self.fix_info_lbl.pack(anchor="w", padx=10, pady=(2, 8))
-
-        # 1. DNS Section
-        dns_box = ttk.LabelFrame(f, text="1. Fast DNS Resolvers & Cache")
-        dns_box.pack(fill="x", padx=10, pady=4)
-        dns_btns = ttk.Frame(dns_box)
-        dns_btns.pack(fill="x", padx=8, pady=6)
-        ttk.Button(
-            dns_btns, text="Cloudflare (1.1.1.1)",
-            command=lambda: self.fix_set_dns(["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]),
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            dns_btns, text="Google (8.8.8.8)",
-            command=lambda: self.fix_set_dns(["8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844"]),
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            dns_btns, text="Quad9 (9.9.9.9)",
-            command=lambda: self.fix_set_dns(["9.9.9.9", "149.112.112.112"]),
-        ).pack(side="left", padx=3)
-        ttk.Button(
-            dns_btns, text="Reset to DHCP (Auto)",
-            command=lambda: self.fix_set_dns(["Empty"]),
-        ).pack(side="left", padx=3)
-        ttk.Button(dns_btns, text="Flush DNS Cache", command=self.fix_flush_dns).pack(side="right", padx=3)
-
-        # 2. MTU & DHCP Section
-        mtu_box = ttk.LabelFrame(f, text="2. Interface MTU & DHCP Lease Recovery")
-        mtu_box.pack(fill="x", padx=10, pady=4)
-        mtu_row = ttk.Frame(mtu_box)
-        mtu_row.pack(fill="x", padx=8, pady=6)
-        ttk.Button(mtu_row, text="Set MTU 1500 (Default)", command=lambda: self.fix_set_mtu(1500)).pack(side="left", padx=3)
-        ttk.Button(mtu_row, text="Set MTU 1420 (VPN-safe)", command=lambda: self.fix_set_mtu(1420)).pack(side="left", padx=3)
-        tk.Label(mtu_row, text="Custom:").pack(side="left", padx=(10, 2))
-        self.fix_custom_mtu_var = tk.StringVar(value="1500")
-        ttk.Entry(mtu_row, textvariable=self.fix_custom_mtu_var, width=6).pack(side="left", padx=2)
-        ttk.Button(mtu_row, text="Apply MTU", command=self.fix_apply_custom_mtu).pack(side="left", padx=3)
-
-        self.sync_mss_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            mtu_box,
-            text="Also sync sysctl net.inet.tcp.mssdflt = MTU - 40 when changing MTU",
-            variable=self.sync_mss_var,
-        ).pack(anchor="w", padx=10, pady=(0, 6))
-
-        dhcp_row = ttk.Frame(mtu_box)
-        dhcp_row.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Button(dhcp_row, text="Renew DHCP Lease (fixes 169.254.x.x)", command=self.fix_renew_dhcp).pack(side="left", padx=3)
-
-        # 3. Routing Priority Section
-        prio_box = ttk.LabelFrame(f, text="3. Network Service Routing Priority")
-        prio_box.pack(fill="x", padx=10, pady=4)
-        prio_row = ttk.Frame(prio_box)
-        prio_row.pack(fill="x", padx=8, pady=6)
-        ttk.Button(
-            prio_row, text="Prioritize Wired Ethernet Over Wi-Fi",
-            command=self.fix_prioritize_ethernet,
-        ).pack(side="left", padx=3)
-
-        self.fix_status_lbl = tk.Label(f, text="", fg="#0a7a0a", wraplength=740, justify="left")
-        self.fix_status_lbl.pack(anchor="w", padx=10, pady=8)
-
-        self.refresh_services()
-
-    def _selected_service_info(self):
-        name = self.fix_service_var.get()
-        for svc in self._services_cache:
-            if svc["name"] == name:
-                return svc
-        return None
-
-    def refresh_services(self):
-        ok, out, _ = run(["networksetup", "-listnetworkserviceorder"], timeout=10)
-        services = [s for s in parse_network_services(out) if s["enabled"]] if ok else []
-        self._services_cache = services
-
-        menu = self.fix_service_menu["menu"]
-        menu.delete(0, "end")
-        names = [s["name"] for s in services]
-        for n in names:
-            menu.add_command(
-                label=n,
-                command=lambda val=n: (self.fix_service_var.set(val), self._update_selected_service_info()),
+        self._capture_snapshot_before_change(f"Apply profile: {name}")
+        all_ok, applied, failed, raw = apply_sysctl_values(diff)
+        if all_ok:
+            return True, f"Applied '{name}' ({len(applied)} parameter{'s' if len(applied) != 1 else ''} updated)."
+        if applied:
+            return True, (
+                f"Applied '{name}' ({len(applied)} set; skipped unsupported OIDs: {', '.join(failed)})."
             )
-        if names:
-            if self.fix_service_var.get() not in names:
-                self.fix_service_var.set(names[0])
-            self._update_selected_service_info()
-        else:
-            self.fix_service_var.set("")
-            self.fix_info_lbl.config(text="No enabled macOS network services detected.")
+        return False, f"Failed to apply '{name}': {raw}"
 
-    def _update_selected_service_info(self):
-        svc = self._selected_service_info()
+    def apply_custom_sysctls(self, values):
+        current = read_all_tcp_sysctls()
+        try:
+            diff = prepare_sysctl_diff(values, current_sysctls=current)
+        except ValueError as exc:
+            return False, str(exc)
+
+        if not diff:
+            return True, "No parameter values differed from live kernel settings."
+
+        self._capture_snapshot_before_change("Manual sysctl parameter update")
+        all_ok, applied, failed, raw = apply_sysctl_values(diff)
+        if all_ok:
+            return True, f"Updated {len(applied)} parameter{'s' if len(applied) != 1 else ''}: {', '.join(applied)}."
+        if applied:
+            return True, f"Updated {', '.join(applied)}; unsupported/rejected: {', '.join(failed)}."
+        return False, f"Failed to apply parameters: {raw}"
+
+    def _resolve_target_service(self, service_name=None):
+        services = self.list_services_with_details()
+        if not services:
+            return None, services
+        if service_name:
+            for s in services:
+                if s["name"] == service_name or s["device"] == service_name:
+                    return s, services
+        for s in services:
+            if s.get("primary"):
+                return s, services
+        for s in services:
+            if s.get("active"):
+                return s, services
+        return services[0], services
+
+    def fix_set_dns(self, service_name, servers):
+        if not servers or not isinstance(servers, list):
+            return False, "Specify at least one DNS resolver IP (or ['Empty'] for DHCP)."
+        for s in servers:
+            if not isinstance(s, str) or not re.match(r"^(Empty|[0-9a-fA-F:.]+)$", s):
+                return False, f"Invalid DNS server address: {s}"
+
+        svc, services = self._resolve_target_service(service_name)
         if not svc:
-            self.fix_info_lbl.config(text="")
-            return
-        name = svc["name"]
-        dev = svc["device"] or "virtual"
-        _, dns_out, _ = run(["networksetup", "-getdnsservers", name], timeout=5)
-        dns_disp = ", ".join(dns_out.splitlines()) if dns_out else "unknown"
-        _, mtu_out, _ = run(["networksetup", "-getMTU", name], timeout=5)
-        mtu_disp = mtu_out.strip() if mtu_out else "unknown"
-        self.fix_info_lbl.config(
-            text=f"Device: {dev}  |  DNS: {dns_disp}\n{mtu_disp}"
+            return False, "No enabled macOS network service found."
+
+        self.snapshots.save(
+            reason=f"Update DNS on {svc['name']}",
+            sysctls=read_all_tcp_sysctls(),
+            services_detail=services,
         )
-
-    def fix_set_dns(self, servers):
-        svc = self._selected_service_info()
-        if not svc:
-            self.fix_status_lbl.config(text="No target network service selected.", fg="#a30000")
-            return
         args = " ".join(shlex.quote(s) for s in servers)
         cmd = (
             f"networksetup -setdnsservers {shlex.quote(svc['name'])} {args} && "
-            "dscacheutil -flushcache && killall -HUP mDNSResponder"
+            "dscacheutil -flushcache && (killall -HUP mDNSResponder || true)"
         )
         ok, out, err = run_privileged(cmd)
-        if ok:
-            label = "DHCP automatic" if servers == ["Empty"] else ", ".join(servers[:2])
-            self.fix_status_lbl.config(text=f"Updated DNS on '{svc['name']}' to {label} and flushed cache.", fg="#0a7a0a")
-            self._update_selected_service_info()
-        else:
-            self.fix_status_lbl.config(text=f"Failed to update DNS: {err or out}", fg="#a30000")
+        if not ok:
+            return False, err or out or "Failed to update DNS servers."
+        label = "DHCP automatic" if servers == ["Empty"] else ", ".join(servers[:2])
+        return True, f"Set DNS on '{svc['name']}' to {label} and flushed resolver cache."
 
     def fix_flush_dns(self):
-        ok, out, err = run_privileged("dscacheutil -flushcache && killall -HUP mDNSResponder")
+        ok, out, err = run_privileged("dscacheutil -flushcache && (killall -HUP mDNSResponder || true)")
         if ok:
-            self.fix_status_lbl.config(text="Flushed macOS DNS cache.", fg="#0a7a0a")
-        else:
-            self.fix_status_lbl.config(text=f"Failed to flush DNS cache: {err or out}", fg="#a30000")
+            return True, "Flushed macOS DNS cache."
+        return False, err or out or "Failed to flush DNS cache."
 
-    def fix_apply_custom_mtu(self):
-        raw = self.fix_custom_mtu_var.get().strip()
+    def fix_set_mtu(self, service_name, mtu, sync_mss=True):
         try:
-            mtu = int(raw)
-        except ValueError:
-            messagebox.showerror(APP_NAME, f"'{raw}' is not a valid integer MTU.")
-            return
-        if not (576 <= mtu <= 9000):
-            messagebox.showerror(APP_NAME, f"MTU {mtu} is outside the safe range 576\u20139000.")
-            return
-        self.fix_set_mtu(mtu)
+            mtu_int = int(mtu)
+        except (TypeError, ValueError):
+            return False, f"Invalid MTU value: {mtu}"
+        if not (576 <= mtu_int <= 9000):
+            return False, f"MTU {mtu_int} is outside the allowed range (576–9000 bytes)."
 
-    def fix_set_mtu(self, mtu):
-        svc = self._selected_service_info()
+        svc, services = self._resolve_target_service(service_name)
         if not svc:
-            self.fix_status_lbl.config(text="No target network service selected.", fg="#a30000")
-            return
-        cmds = [f"networksetup -setMTU {shlex.quote(svc['name'])} {mtu}"]
-        if self.sync_mss_var.get():
-            mss = max(512, min(1460, mtu - 40))
+            return False, "No enabled macOS network service found."
+
+        self.snapshots.save(
+            reason=f"Set MTU {mtu_int} on {svc['name']}",
+            sysctls=read_all_tcp_sysctls(),
+            services_detail=services,
+        )
+        cmds = [f"networksetup -setMTU {shlex.quote(svc['name'])} {mtu_int}"]
+        mss = max(512, min(1460, mtu_int - 40))
+        if sync_mss:
             cmds.append(f"(sysctl -w net.inet.tcp.mssdflt={mss} >/dev/null 2>&1 || true)")
         ok, out, err = run_privileged(" && ".join(cmds))
-        if ok:
-            mss_msg = f" (and net.inet.tcp.mssdflt={max(512, min(1460, mtu - 40))})" if self.sync_mss_var.get() else ""
-            self.fix_status_lbl.config(text=f"Set MTU on '{svc['name']}' to {mtu}{mss_msg}.", fg="#0a7a0a")
-            self._update_selected_service_info()
-            self.refresh_overview()
-            self.reload_advanced()
-        else:
-            self.fix_status_lbl.config(text=f"Failed to set MTU (service may not support manual MTU): {err or out}", fg="#a30000")
+        if not ok:
+            return False, err or out or "Failed to set MTU (hardware may not support custom MTU)."
+        mss_note = f" and net.inet.tcp.mssdflt={mss}" if sync_mss else ""
+        return True, f"Set MTU on '{svc['name']}' to {mtu_int} bytes{mss_note}."
 
-    def fix_renew_dhcp(self):
-        svc = self._selected_service_info()
-        if not svc or not svc["device"]:
-            self.fix_status_lbl.config(text="Select a physical network service (with a device like en0) first.", fg="#a30000")
-            return
-        cmd = f"ipconfig set {shlex.quote(svc['device'])} DHCP"
-        ok, out, err = run_privileged(cmd)
+    def fix_renew_dhcp(self, service_or_device=None):
+        svc, _ = self._resolve_target_service(service_or_device)
+        device = None
+        label = service_or_device or ""
+        if svc and svc.get("device"):
+            device = svc["device"]
+            label = f"{svc['name']} ({device})"
+        elif service_or_device and re.match(r"^en\d+$", str(service_or_device)):
+            device = str(service_or_device)
+            label = device
+
+        if not device:
+            return False, "Select a physical network service (such as en0) to renew DHCP."
+
+        ok, out, err = run_privileged(f"ipconfig set {shlex.quote(device)} DHCP")
         if ok:
-            self.fix_status_lbl.config(text=f"Triggered DHCP lease renewal on {svc['device']} ({svc['name']}).", fg="#0a7a0a")
-            self._update_selected_service_info()
-        else:
-            self.fix_status_lbl.config(text=f"Failed to renew DHCP: {err or out}", fg="#a30000")
+            return True, f"Requested fresh DHCP lease on {label}."
+        return False, err or out or "Failed to renew DHCP lease."
 
     def fix_prioritize_ethernet(self):
-        self.refresh_services()
-        enabled = [s for s in self._services_cache if s["enabled"]]
-        if not enabled:
-            self.fix_status_lbl.config(text="No enabled network services found.", fg="#a30000")
-            return
+        services = self.list_services_with_details()
+        if not services:
+            return False, "No enabled macOS network services found."
+
         wired = []
         others = []
-        for s in enabled:
+        for s in services:
             dev = s["device"]
             nl = (s["name"] + " " + s["port"]).lower()
             is_wifi = "wi-fi" in nl or "airport" in nl
-            is_wired = dev.startswith("en") and not is_wifi and "thunderbolt bridge" not in nl and "iphone usb" not in nl
+            is_wired = (
+                dev.startswith("en")
+                and not is_wifi
+                and "thunderbolt bridge" not in nl
+                and "iphone usb" not in nl
+            )
             if is_wired:
                 wired.append(s["name"])
             else:
                 others.append(s["name"])
+
         if not wired:
-            self.fix_status_lbl.config(text="No wired Ethernet / USB-C LAN interface found to prioritize.", fg="#a36a00")
-            return
+            return False, "No wired Ethernet or USB-C LAN service detected."
         new_order = wired + others
-        if new_order == [s["name"] for s in enabled]:
-            self.fix_status_lbl.config(text="Wired Ethernet is already prioritized ahead of Wi-Fi.", fg="#0a7a0a")
-            return
+        if new_order == [s["name"] for s in services]:
+            return True, "Wired Ethernet is already ordered ahead of Wi-Fi."
+
+        self.snapshots.save(
+            reason="Prioritize Ethernet over Wi-Fi",
+            sysctls=read_all_tcp_sysctls(),
+            services_detail=services,
+        )
         args = " ".join(shlex.quote(n) for n in new_order)
         ok, out, err = run_privileged(f"networksetup -ordernetworkservices {args}")
         if ok:
-            self.fix_status_lbl.config(text=f"Updated service order: {' > '.join(new_order[:4])}", fg="#0a7a0a")
-            self.refresh_services()
-        else:
-            self.fix_status_lbl.config(text=f"Failed to reorder services: {err or out}", fg="#a30000")
+            return True, f"Updated service priority: {' -> '.join(new_order[:4])}."
+        return False, err or out or "Failed to reorder network services."
 
-    # ------------------------------------------------------------------ #
-    # Persistence (LaunchDaemon so presets survive reboot)
-    # ------------------------------------------------------------------ #
-    def _build_persistence(self):
-        f = self.tab_persist
-        tk.Label(
-            f, text="sysctl -w changes are reset on reboot. Installing this "
-                    "LaunchDaemon re-applies your last-applied preset at every "
-                    "boot by running a small root-owned script.",
-            wraplength=740, justify="left", fg="#444"
-        ).pack(anchor="w", padx=10, pady=10)
-
-        self.persist_preset_var = tk.StringVar(value=list(PRESETS.keys())[1])
-        row = ttk.Frame(f)
-        row.pack(anchor="w", padx=10, pady=4)
-        tk.Label(row, text="Preset to persist:").pack(side="left")
-        ttk.OptionMenu(row, self.persist_preset_var, self.persist_preset_var.get(), *PRESETS.keys()).pack(side="left", padx=6)
-
-        btns = ttk.Frame(f)
-        btns.pack(anchor="w", padx=10, pady=10)
-        ttk.Button(btns, text="Install (apply at every boot)", command=self.install_persistence).pack(side="left", padx=4)
-        ttk.Button(btns, text="Uninstall", command=self.uninstall_persistence).pack(side="left", padx=4)
-        ttk.Button(btns, text="Check status", command=self.check_persistence).pack(side="left", padx=4)
-
-        self.persist_status = tk.Label(f, text="", fg="#0a7a0a", wraplength=740, justify="left")
-        self.persist_status.pack(anchor="w", padx=10, pady=10)
-
-    def install_persistence(self):
-        name = self.persist_preset_var.get()
-        values = PRESETS[name] or MACOS_DEFAULTS
-        # '|| true' on each line so one unsupported key at boot can't stop
-        # the rest of the script (and can't crash-loop the LaunchDaemon).
-        script_lines = ["#!/bin/sh"] + [f"sysctl -w {k}={v} || true" for k, v in values.items()]
+    def install_persistence(self, preset_name):
+        if preset_name not in PRESETS:
+            return False, f"Unknown profile: {preset_name}"
+        values = order_sysctl_writes(PRESETS[preset_name] or MACOS_DEFAULTS)
+        script_lines = ["#!/bin/sh"] + [f"sysctl -w {k}={int(v)} || true" for k, v in values.items()]
         script_content = "\n".join(script_lines) + "\n"
 
         plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1170,14 +1258,12 @@ class TCPOptimizerApp:
 </dict>
 </plist>
 """
-        # Stage script + plist inside a private temporary directory, then move
-        # into place and set ownership/permissions as one privileged operation.
         with tempfile.TemporaryDirectory(prefix="tcpoptimizer-") as tmpdir:
             tmp_script = os.path.join(tmpdir, "tcpoptimizer-apply.sh")
             tmp_plist = os.path.join(tmpdir, "tcpoptimizer.plist")
-            with open(tmp_script, "w") as fh:
+            with open(tmp_script, "w", encoding="utf-8") as fh:
                 fh.write(script_content)
-            with open(tmp_plist, "w") as fh:
+            with open(tmp_plist, "w", encoding="utf-8") as fh:
                 fh.write(plist_content)
 
             cmd = (
@@ -1194,11 +1280,8 @@ class TCPOptimizerApp:
             )
             ok, out, err = run_privileged(cmd)
         if ok:
-            self.persist_status.config(
-                text=f"Installed. '{name}' will be re-applied at every boot.\n{out}", fg="#0a7a0a"
-            )
-        else:
-            self.persist_status.config(text=f"Install failed: {err or out}", fg="#a30000")
+            return True, f"Installed boot daemon for '{preset_name}'."
+        return False, err or out or "LaunchDaemon installation failed."
 
     def uninstall_persistence(self):
         cmd = (
@@ -1208,34 +1291,360 @@ class TCPOptimizerApp:
         )
         ok, out, err = run_privileged(cmd)
         if ok:
-            self.persist_status.config(text="Uninstalled boot-time persistence.", fg="#0a7a0a")
+            return True, "Removed boot-time LaunchDaemon."
+        return False, err or out or "LaunchDaemon removal failed."
+
+    def execute_inline_action(self, payload):
+        action_id = payload.get("id")
+        svc = payload.get("service")
+        if action_id == "apply_preset":
+            return self.apply_preset(payload.get("preset", ""))
+        if action_id == "set_sysctl":
+            return self.apply_custom_sysctls(payload.get("values") or {})
+        if action_id == "set_dns":
+            return self.fix_set_dns(svc, payload.get("servers") or [])
+        if action_id == "flush_dns":
+            return self.fix_flush_dns()
+        if action_id == "set_mtu":
+            return self.fix_set_mtu(svc, payload.get("mtu"), sync_mss=bool(payload.get("sync_mss", True)))
+        if action_id == "renew_dhcp":
+            return self.fix_renew_dhcp(payload.get("device") or svc)
+        if action_id == "prioritize_ethernet":
+            return self.fix_prioritize_ethernet()
+        return False, f"Unknown inline action: {action_id}"
+
+
+# ---------------------------------------------------------------------------
+# Hardened Local Loopback HTTP Server
+# ---------------------------------------------------------------------------
+def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
+    """
+    Create a loopback-only `ThreadingHTTPServer` guarded by a per-session
+    `X-Session-Token` header and `Origin` verification.
+    """
+    token = session_token or secrets.token_urlsafe(32)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            # Silence per-request stdout noise (especially 2s pulse polling)
+            return
+
+        def _send_json(self, status_code, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _verify_api_auth(self):
+            supplied = self.headers.get("X-Session-Token", "")
+            if not supplied or not hmac.compare_digest(supplied, token):
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid session token."})
+                return False
+
+            origin = self.headers.get("Origin")
+            if origin:
+                srv_port = self.server.server_address[1]
+                allowed = {
+                    f"http://127.0.0.1:{srv_port}",
+                    f"http://localhost:{srv_port}",
+                }
+                if origin not in allowed:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Origin rejected."})
+                    return False
+            return True
+
+        def _read_json_body(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            if length > 65536:
+                raise ValueError("Payload too large.")
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/":
+                html_doc = render_app_html(token, engine.get_full_state()).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html_doc)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+                )
+                self.end_headers()
+                self.wfile.write(html_doc)
+                return
+
+            if path == "/favicon.ico":
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if not path.startswith("/api/"):
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+                return
+
+            if not self._verify_api_auth():
+                return
+
+            if path == "/api/state":
+                self._send_json(HTTPStatus.OK, {"ok": True, "state": engine.get_full_state()})
+            elif path == "/api/path-probe":
+                self._send_json(HTTPStatus.OK, {"ok": True, "hop": engine.probe_path()})
+            elif path == "/api/pulse":
+                self._send_json(HTTPStatus.OK, {"ok": True, **engine.pulse()})
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown API endpoint."})
+
+        def do_POST(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if not path.startswith("/api/"):
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found."})
+                return
+
+            if not self._verify_api_auth():
+                return
+
+            if path == "/api/diag-all":
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    for event in engine.stream_all_checks(include_networkquality=True):
+                        line = (json.dumps(event) + "\n").encode("utf-8")
+                        self.wfile.write(line)
+                        self.wfile.flush()
+                except BrokenPipeError:
+                    pass
+                return
+
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
+                return
+
+            if path.startswith("/api/diag/"):
+                check_name = path.split("/api/diag/", 1)[1]
+                try:
+                    rep_dict = engine.run_check_by_name(check_name)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "report": rep_dict})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/preset":
+                ok, msg = engine.apply_preset(body.get("name", ""))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/sysctls":
+                ok, msg = engine.apply_custom_sysctls(body.get("values") or {})
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/fix/dns":
+                ok, msg = engine.fix_set_dns(body.get("service"), body.get("servers") or [])
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/fix/flush-dns":
+                ok, msg = engine.fix_flush_dns()
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg})
+                return
+
+            if path == "/api/fix/mtu":
+                ok, msg = engine.fix_set_mtu(body.get("service"), body.get("mtu"), sync_mss=bool(body.get("sync_mss", True)))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/fix/renew-dhcp":
+                ok, msg = engine.fix_renew_dhcp(body.get("service"))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/fix/prioritize-ethernet":
+                ok, msg = engine.fix_prioritize_ethernet()
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/persistence/install":
+                ok, msg = engine.install_persistence(body.get("preset", ""))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/persistence/uninstall":
+                ok, msg = engine.uninstall_persistence()
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/snapshot/restore":
+                ok, msg = engine.snapshots.restore()
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/action":
+                ok, msg = engine.execute_inline_action(body)
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/benchmark/baseline":
+                rep = engine.capture_baseline()
+                self._send_json(HTTPStatus.OK, {"ok": True, "report": rep.to_dict(), "state": engine.get_full_state()})
+                return
+
+            if path == "/api/benchmark/compare":
+                try:
+                    rep = engine.compare_to_baseline()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "report": rep.to_dict()})
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown API endpoint."})
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server, token
+
+
+# ---------------------------------------------------------------------------
+# Headless CLI Runner
+# ---------------------------------------------------------------------------
+def run_cli(args):
+    engine = TCPOptimizerEngine()
+    sysctls = read_all_tcp_sysctls()
+
+    if args.check:
+        rep_dict = engine.run_check_by_name(args.check)
+        if args.json:
+            print(json.dumps({"sysctls": sysctls, "reports": [rep_dict]}, indent=2))
         else:
-            self.persist_status.config(text=f"Uninstall failed: {err or out}", fg="#a30000")
-
-    def check_persistence(self):
-        if os.path.exists(LAUNCH_DAEMON_PATH):
-            ok, out, _ = run(["launchctl", "list", LAUNCH_DAEMON_LABEL])
-            self.persist_status.config(
-                text=f"LaunchDaemon present at {LAUNCH_DAEMON_PATH}.\n{out}", fg="#0a7a0a"
+            rep = DiagnosticReport(
+                title=rep_dict["title"],
+                status=rep_dict["status"],
+                summary=rep_dict["summary"],
+                findings=[(f["key"], f["value"]) for f in rep_dict["findings"]],
+                issues=[(i["severity"], i["description"]) for i in rep_dict["issues"]],
+                recommendations=rep_dict["recommendations"],
+                raw=rep_dict["raw"],
             )
-        elif os.path.exists(LEGACY_LAUNCH_DAEMON_PATH):
-            ok, out, _ = run(["launchctl", "list", LEGACY_LAUNCH_DAEMON_LABEL])
-            self.persist_status.config(
-                text=f"Legacy LaunchDaemon present at {LEGACY_LAUNCH_DAEMON_PATH}.\n{out}", fg="#a36a00"
-            )
-        else:
-            self.persist_status.config(text="Not installed.", fg="#777")
+            print(rep.format_text(cmd=rep_dict["cmd"], include_raw=args.raw))
+        return 0
+
+    reports = []
+    for event in engine.stream_all_checks(include_networkquality=args.full):
+        if event["type"] == "report":
+            reports.append(event["report"])
+
+    if args.json:
+        print(json.dumps({"sysctls": sysctls, "reports": reports}, indent=2))
+        return 0
+
+    print("Kernel TCP/UDP Parameters")
+    print("-" * 72)
+    for key, meta in TCP_KEYS.items():
+        val = sysctls.get(key)
+        default_val = MACOS_DEFAULTS.get(key)
+        tag = " (tuned)" if val is not None and str(val) != str(default_val) else ""
+        print(f"  {key:34s} = {str(val if val is not None else 'unavailable'):>10s}{tag}  [{meta['label']}]")
+    print()
+
+    for r in reports:
+        rep = DiagnosticReport(
+            title=r["title"],
+            status=r["status"],
+            summary=r["summary"],
+            findings=[(f["key"], f["value"]) for f in r["findings"]],
+            issues=[(i["severity"], i["description"]) for i in r["issues"]],
+            recommendations=r["recommendations"],
+            raw=r["raw"],
+        )
+        print(rep.format_text(cmd=r["cmd"], include_raw=args.raw))
+    return 0
 
 
-def main():
-    root = tk.Tk()
+def parse_args(argv=None):
+    # Filter macOS Finder / py2app `-psn_0_...` process serial number argument
+    cleaned = [a for a in (argv if argv is not None else sys.argv[1:]) if not a.startswith("-psn_")]
+    parser = argparse.ArgumentParser(
+        description="macOS network diagnostic, remediation, and TCP/UDP tuning tool."
+    )
+    parser.add_argument("--cli", action="store_true", help="Run diagnostics in terminal and exit.")
+    parser.add_argument("--full", action="store_true", help="Include networkQuality saturation test in --cli mode.")
+    parser.add_argument("--check", choices=[
+        "wifi", "ifconfig", "services", "dns", "ping", "pmtud", "tcp_stats", "networkquality"
+    ], help="Run a single check in --cli mode.")
+    parser.add_argument("--raw", action="store_true", help="Include raw CLI output in --cli text reports.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output in --cli mode.")
+    parser.add_argument("--browser", action="store_true", help="Open UI in default browser instead of native WKWebView.")
+    parser.add_argument("--no-open", action="store_true", help="Start local server without launching a window.")
+    parser.add_argument("--port", type=int, default=0, help="Bind local server to a specific port on 127.0.0.1.")
+    return parser.parse_args(cleaned)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.cli:
+        sys.exit(run_cli(args))
+
+    engine = TCPOptimizerEngine()
+    server, _ = create_http_server(engine, host="127.0.0.1", port=args.port)
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
     try:
-        # Slightly nicer default styling where available.
-        ttk.Style().theme_use("aqua" if is_macos() else "clam")
-    except tk.TclError:
+        if args.no_open:
+            print(f"{APP_NAME} listening on {url} (Ctrl+C to stop)", flush=True)
+            while srv_thread.is_alive():
+                time.sleep(0.5)
+        else:
+            mode, host_proc = launch_ui(url, prefer_browser=args.browser)
+            if mode == "native" and host_proc is not None:
+                host_proc.wait()
+            else:
+                print(f"{APP_NAME} opened in browser at {url} (Ctrl+C to stop)", flush=True)
+                while srv_thread.is_alive():
+                    time.sleep(0.5)
+    except KeyboardInterrupt:
         pass
-    app = TCPOptimizerApp(root)
-    root.mainloop()
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":
