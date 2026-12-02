@@ -6,7 +6,7 @@ Diagnostic, network remediation, and kernel TCP/UDP tuning tool for macOS.
 
 Separates physical Wi-Fi, Ethernet negotiation, DNS, MTU, packet-loss, and
 bufferbloat bottlenecks from kernel socket buffer limits, provides one-click
-remediations with pre-change rollback snapshots, and hosts a native macOS
+remediations with multi-point rollback snapshots, and hosts a native macOS
 WKWebView desktop interface (with browser fallback and `--cli` mode) using
 only Python's standard library.
 
@@ -34,11 +34,12 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from diagnostics import (
     DiagnosticReport,
     _active_devices_from_ifconfig,
+    calculate_bdp_recommendation,
     compare_benchmarks,
     extract_benchmark_metrics,
     extract_default_gateway,
@@ -53,22 +54,40 @@ from diagnostics import (
     parse_service_order_output,
     parse_tcp_stats_output,
     parse_wifi_output,
+    synthesize_diagnostics,
 )
 from ui import launch_ui, render_app_html
 
 APP_NAME = "TCP Optimizer"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 LAUNCH_DAEMON_LABEL = "com.cwmoriarty.tcpoptimizer"
 LEGACY_LAUNCH_DAEMON_LABEL = "com.punksm4ck.tcpoptimizer"
 LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LAUNCH_DAEMON_LABEL}.plist"
 LEGACY_LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LEGACY_LAUNCH_DAEMON_LABEL}.plist"
 SCRIPT_INSTALL_PATH = "/usr/local/sbin/tcpoptimizer-apply.sh"
-DEFAULT_SNAPSHOT_PATH = Path.home() / ".config" / "tcp-optimizer" / "last_snapshot.json"
+
+CONFIG_DIR = Path.home() / ".config" / "tcp-optimizer"
+DEFAULT_SNAPSHOT_PATH = CONFIG_DIR / "snapshots.json"
+LEGACY_SNAPSHOT_PATH = CONFIG_DIR / "last_snapshot.json"
+DEFAULT_BASELINE_PATH = CONFIG_DIR / "baseline.json"
+MAX_SNAPSHOT_HISTORY = 10
 
 AIRPORT_BIN = (
     "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/"
     "Current/Resources/airport"
 )
+
+# Canonical top-to-bottom network layer order for UI and CLI reporting
+CHECK_SEQUENCE = [
+    "wifi",
+    "ifconfig",
+    "services",
+    "ping",
+    "dns",
+    "pmtud",
+    "tcp_stats",
+    "networkquality",
+]
 
 # ---------------------------------------------------------------------------
 # Supported macOS sysctl keys with documented bounds.
@@ -213,24 +232,78 @@ MACOS_DEFAULTS = {
     "net.inet.tcp.accurate_ecn": 0,
 }
 
+BUFFER_CHILD_KEYS = (
+    "net.inet.tcp.autorcvbufmax",
+    "net.inet.tcp.autosndbufmax",
+    "net.inet.tcp.sendspace",
+    "net.inet.tcp.recvspace",
+    "net.inet.udp.recvspace",
+)
+
 
 def is_macos():
     return platform.system() == "Darwin"
 
 
-def run(cmd, timeout=15):
-    """Run a non-privileged command and return `(ok, stdout, stderr)`."""
+def run(cmd, timeout=15, cancel_event=None, proc_registry=None):
+    """
+    Run a non-privileged command and return `(ok, stdout, stderr)`.
+    When `cancel_event` or `proc_registry` is provided, tracks the child process
+    so in-flight long-running checks (like `networkQuality`) can be cancelled
+    immediately without waiting for `timeout`.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return False, "", "Cancelled"
+
+    if cancel_event is None and proc_registry is None:
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            return p.returncode == 0, p.stdout.strip(), p.stderr.strip()
+        except subprocess.TimeoutExpired as e:
+            out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+            timeout_msg = f"Command timed out after {timeout}s"
+            err_msg = f"{err.strip()}\n{timeout_msg}".strip() if err.strip() else timeout_msg
+            return False, out.strip(), err_msg
+        except Exception as e:
+            return False, "", str(e)
+
+    proc = None
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        return p.returncode == 0, p.stdout.strip(), p.stderr.strip()
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
-        err = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
-        timeout_msg = f"Command timed out after {timeout}s"
-        err_msg = f"{err.strip()}\n{timeout_msg}".strip() if err.strip() else timeout_msg
-        return False, out.strip(), err_msg
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if proc_registry is not None:
+            proc_registry.add(proc)
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+                return False, (out or "").strip(), "Cancelled"
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc.terminate()
+                try:
+                    out, err = proc.communicate(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    out, err = proc.communicate()
+                timeout_msg = f"Command timed out after {timeout}s"
+                err_s = (err or "").strip()
+                return False, (out or "").strip(), (f"{err_s}\n{timeout_msg}" if err_s else timeout_msg)
+            try:
+                out, err = proc.communicate(timeout=min(0.25, rem))
+                return proc.returncode == 0, (out or "").strip(), (err or "").strip()
+            except subprocess.TimeoutExpired:
+                continue
     except Exception as e:
         return False, "", str(e)
+    finally:
+        if proc is not None and proc_registry is not None:
+            proc_registry.discard(proc)
 
 
 def run_privileged(shell_command):
@@ -268,36 +341,65 @@ def read_sysctl(key):
 def read_all_tcp_sysctls():
     """
     Read all supported `TCP_KEYS` in a single `sysctl` subprocess (~5 ms)
-    instead of spawning 12 separate processes. Unknown OIDs on older/newer
-    macOS versions emit to stderr while valid OIDs still print on stdout.
+    instead of spawning 12 separate processes.
     """
     keys = list(TCP_KEYS.keys())
     _, out, _ = run(["sysctl", *keys], timeout=5)
     return parse_batch_sysctl_output(out, keys=keys)
 
 
-def order_sysctl_writes(values):
-    """Ensure `kern.ipc.maxsockbuf` is applied first when raising socket buffers."""
-    if "kern.ipc.maxsockbuf" not in values:
-        return dict(values)
-    ordered = {"kern.ipc.maxsockbuf": values["kern.ipc.maxsockbuf"]}
+def order_sysctl_writes(values, current_sysctls=None):
+    """
+    Order sysctl writes safely in BOTH directions for macOS XNU:
+    - When raising `kern.ipc.maxsockbuf` (or when live value is unknown):
+      `maxsockbuf` -> `autorcvbufmax`/`autosndbufmax` -> `sendspace`/`recvspace`/`udp` -> others.
+    - When lowering `kern.ipc.maxsockbuf` below its current live value:
+      `sendspace`/`recvspace`/`udp` -> `autorcvbufmax`/`autosndbufmax` -> `maxsockbuf` -> others,
+      preventing XNU from rejecting a lowered ceiling while larger child buffers are active.
+    """
+    if not values:
+        return {}
+
+    lowering_max = False
+    if "kern.ipc.maxsockbuf" in values and current_sysctls:
+        cur_raw = current_sysctls.get("kern.ipc.maxsockbuf")
+        if cur_raw is not None:
+            try:
+                lowering_max = int(values["kern.ipc.maxsockbuf"]) < int(cur_raw)
+            except (TypeError, ValueError):
+                lowering_max = False
+
+    sock_init = ("net.inet.tcp.sendspace", "net.inet.tcp.recvspace", "net.inet.udp.recvspace")
+    auto_ceil = ("net.inet.tcp.autorcvbufmax", "net.inet.tcp.autosndbufmax")
+
+    if lowering_max:
+        priority = [*sock_init, *auto_ceil, "kern.ipc.maxsockbuf"]
+    else:
+        priority = ["kern.ipc.maxsockbuf", *auto_ceil, *sock_init]
+
+    ordered = {}
+    for k in priority:
+        if k in values:
+            ordered[k] = values[k]
     for k, v in values.items():
-        if k != "kern.ipc.maxsockbuf":
+        if k not in ordered:
             ordered[k] = v
     return ordered
 
 
 def prepare_sysctl_diff(requested_values, current_sysctls=None):
     """
-    Validate requested `{key: value}` bounds against `TCP_KEYS`, filter out
-    keys that already match `current_sysctls`, and order `kern.ipc.maxsockbuf`
-    first. Raises `ValueError` on invalid keys or out-of-range values.
+    Validate requested `{key: value}` bounds against `TCP_KEYS`, check cross-key
+    `kern.ipc.maxsockbuf` headroom (auto-raising `maxsockbuf` when a raised
+    child buffer exceeds the live ceiling, or raising `ValueError` if an
+    explicitly requested `maxsockbuf` is smaller than a requested child buffer),
+    filter out unchanged keys, and order writes safely.
     """
     if not isinstance(requested_values, dict):
         raise ValueError("Expected a mapping of sysctl keys to integer values.")
 
     live = current_sysctls if current_sysctls is not None else read_all_tcp_sysctls()
-    validated = {}
+    validated_all = {}
     for key, raw_val in requested_values.items():
         if key not in TCP_KEYS:
             raise ValueError(f"Unsupported sysctl key: {key}")
@@ -312,14 +414,46 @@ def prepare_sysctl_diff(requested_values, current_sysctls=None):
             raise ValueError(
                 f"{key}: {val} is outside the safe range {meta['min']}–{meta['max']}."
             )
+        validated_all[key] = val
+
+    # Cross-key headroom check between child buffers and kern.ipc.maxsockbuf
+    effective = {}
+    for k in TCP_KEYS:
+        if k in validated_all:
+            effective[k] = validated_all[k]
+        elif live.get(k) is not None:
+            try:
+                effective[k] = int(live[k])
+            except ValueError:
+                pass
+
+    requested_children = [validated_all[k] for k in BUFFER_CHILD_KEYS if k in validated_all]
+    if requested_children:
+        max_req_child = max(requested_children)
+        eff_maxsock = effective.get("kern.ipc.maxsockbuf")
+        if "kern.ipc.maxsockbuf" in validated_all:
+            if validated_all["kern.ipc.maxsockbuf"] < max_req_child:
+                raise ValueError(
+                    f"kern.ipc.maxsockbuf ({validated_all['kern.ipc.maxsockbuf']:,}) must be >= "
+                    f"requested socket buffer ceiling ({max_req_child:,})."
+                )
+        elif eff_maxsock is not None and eff_maxsock < max_req_child:
+            # Automatically raise maxsockbuf (with XNU sbreserve headroom) so child write succeeds
+            validated_all["kern.ipc.maxsockbuf"] = min(
+                TCP_KEYS["kern.ipc.maxsockbuf"]["max"],
+                max(max_req_child, min(33554432, max_req_child * 2)),
+            )
+
+    diff_only = {}
+    for key, val in validated_all.items():
         if live.get(key) is not None and str(live[key]) == str(val):
             continue
-        validated[key] = val
+        diff_only[key] = val
 
-    return order_sysctl_writes(validated)
+    return order_sysctl_writes(diff_only, current_sysctls=live)
 
 
-def apply_sysctl_values(values):
+def apply_sysctl_values(values, current_sysctls=None):
     """
     Apply `{sysctl_key: int_val}` in a single privileged call, isolating each
     write with `;` so an unsupported OID on a specific macOS release cannot
@@ -327,7 +461,7 @@ def apply_sysctl_values(values):
     """
     if not values:
         return True, [], [], ""
-    ordered = order_sysctl_writes(values)
+    ordered = order_sysctl_writes(values, current_sysctls=current_sysctls)
     parts = []
     for k, v in ordered.items():
         if k not in TCP_KEYS:
@@ -348,16 +482,41 @@ def apply_sysctl_values(values):
     return (len(failed) == 0), applied, failed, out
 
 
+def _format_ping_target(ip, iface=None):
+    """Format IPv4/IPv6 ping target, attaching `%iface` to IPv6 link-local addresses."""
+    if not ip:
+        return None
+    if ":" in ip and ip.lower().startswith("fe80:") and "%" not in ip and iface:
+        return f"{ip}%{iface}"
+    return ip
+
+
+def _build_ping_cmd(ip, iface=None, count=1, interval=None, wait_ms=1000):
+    """Construct macOS `ping` or `ping6` command with proper timeout flags."""
+    target = _format_ping_target(ip, iface)
+    if ":" in target:
+        cmd = ["ping6", "-c", str(count), "-X", str(max(1, int(round(wait_ms / 1000.0))))]
+        if interval is not None and count > 1:
+            cmd.extend(["-i", str(interval)])
+        cmd.append(target)
+        return cmd
+    cmd = ["ping", "-c", str(count), "-W", str(wait_ms)]
+    if interval is not None and count > 1:
+        cmd.extend(["-i", str(interval)])
+    cmd.append(target)
+    return cmd
+
+
 def _parse_single_ping_rtt(out):
-    """Extract single-probe RTT in ms from `ping -c 1` output."""
-    m = re.search(r"time[=<]([\d\.]+)\s*ms", out or "")
-    if m:
-        return float(m.group(1))
+    """Extract average RTT (when summary present) or single-probe RTT in ms."""
     m_avg = re.search(
-        r"round-trip min/avg/max/stddev\s*=\s*[\d\.]+/([\d\.]+)/",
+        r"round-trip min/avg/max/std-?dev\s*=\s*[\d\.]+/([\d\.]+)/",
         out or "",
     )
-    return float(m_avg.group(1)) if m_avg else None
+    if m_avg:
+        return float(m_avg.group(1))
+    m = re.search(r"time[=<]([\d\.]+)\s*ms", out or "")
+    return float(m.group(1)) if m else None
 
 
 def _parse_mtu_int(mtu_output):
@@ -374,32 +533,109 @@ def _parse_dns_servers_list(dns_output):
     return servers if servers else ["Empty"]
 
 
+def _write_private_json(path, payload):
+    """Atomically write JSON with `0700` parent dir and `0600` file permissions."""
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 class SnapshotManager:
     """
-    Persists pre-change sysctl, DNS, MTU, and service-priority state to disk
-    (`0600` permissions) so privileged modifications can be reverted in one click.
+    Persists a bounded ring of up to `MAX_SNAPSHOT_HISTORY` pre-change network
+    snapshots (`0600` permissions) so users can revert either their most recent
+    change or an earlier baseline (such as original pre-tuning settings).
     """
 
     def __init__(self, path=None):
         self.path = Path(path) if path is not None else DEFAULT_SNAPSHOT_PATH
+        self._legacy_path = LEGACY_SNAPSHOT_PATH if path is None else None
 
-    def load(self):
-        if not self.path.exists():
-            return None
+    def _load_all(self):
+        target = self.path
+        if not target.exists() and self._legacy_path and self._legacy_path.exists():
+            target = self._legacy_path
+        if not target.exists():
+            return []
         try:
-            with open(self.path, "r", encoding="utf-8") as fh:
+            with open(target, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            return data if isinstance(data, dict) else None
         except (OSError, json.JSONDecodeError):
+            return []
+
+        if isinstance(data, dict) and isinstance(data.get("snapshots"), list):
+            return [s for s in data["snapshots"] if isinstance(s, dict)]
+        if isinstance(data, dict) and "timestamp" in data:
+            if "id" not in data:
+                data["id"] = "legacy-0"
+            return [data]
+        return []
+
+    def _save_all(self, snapshots):
+        if not snapshots:
+            for p in (self.path, self._legacy_path):
+                if p and p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            return
+        _write_private_json(self.path, {"snapshots": snapshots[:MAX_SNAPSHOT_HISTORY]})
+        if self._legacy_path and self._legacy_path != self.path and self._legacy_path.exists():
+            try:
+                self._legacy_path.unlink()
+            except OSError:
+                pass
+
+    def list_snapshots(self):
+        items = []
+        for s in self._load_all():
+            items.append({
+                "id": s.get("id") or s.get("timestamp"),
+                "timestamp": s.get("timestamp"),
+                "reason": s.get("reason") or "Configuration change",
+                "sysctl_count": len(s.get("sysctls") or {}),
+                "service_count": len(s.get("services") or {}),
+            })
+        return items
+
+    def load(self, snapshot_id=None):
+        snaps = self._load_all()
+        if not snaps:
             return None
+        if snapshot_id:
+            for s in snaps:
+                if s.get("id") == snapshot_id or s.get("timestamp") == snapshot_id:
+                    return s
+            return None
+        return snaps[0]
 
     def summary(self):
-        snap = self.load()
-        if not snap:
+        snaps = self.list_snapshots()
+        if not snaps:
             return None
+        latest = snaps[0]
         return {
-            "timestamp": snap.get("timestamp"),
-            "reason": snap.get("reason"),
+            "id": latest["id"],
+            "timestamp": latest["timestamp"],
+            "reason": latest["reason"],
+            "count": len(snaps),
+            "history": snaps,
         }
 
     def save(self, reason, sysctls, services_detail):
@@ -421,7 +657,8 @@ class SnapshotManager:
                 "mtu": s.get("mtu_int"),
             }
 
-        payload = {
+        entry = {
+            "id": f"snap-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "reason": reason,
             "sysctls": clean_sysctls,
@@ -429,31 +666,15 @@ class SnapshotManager:
             "services": svc_map,
         }
 
-        parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-
-        fd, tmp_name = tempfile.mkstemp(prefix=".snap-", dir=str(parent))
-        try:
-            os.chmod(tmp_name, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, indent=2)
-            os.replace(tmp_name, self.path)
-        finally:
-            if os.path.exists(tmp_name):
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
+        existing = self._load_all()
+        updated = [entry, *existing][:MAX_SNAPSHOT_HISTORY]
+        self._save_all(updated)
         return self.summary()
 
-    def build_restore_commands(self, snapshot):
+    def build_restore_commands(self, snapshot, current_sysctls=None):
         """Construct shell command list to restore `snapshot` in a single admin prompt."""
         cmds = []
-        sysctls = order_sysctl_writes(snapshot.get("sysctls") or {})
+        sysctls = order_sysctl_writes(snapshot.get("sysctls") or {}, current_sysctls=current_sysctls)
         for k, v in sysctls.items():
             if k in TCP_KEYS:
                 cmds.append(f"(sysctl -w {k}={int(v)} >/dev/null 2>&1 || true)")
@@ -474,43 +695,148 @@ class SnapshotManager:
         cmds.append("(dscacheutil -flushcache >/dev/null 2>&1; killall -HUP mDNSResponder >/dev/null 2>&1 || true)")
         return cmds
 
-    def restore(self):
-        snap = self.load()
-        if not snap:
+    def restore(self, snapshot_id=None):
+        snaps = self._load_all()
+        if not snaps:
             return False, "No saved snapshot found to restore."
-        cmds = self.build_restore_commands(snap)
+
+        target_idx = 0
+        if snapshot_id:
+            found = None
+            for idx, s in enumerate(snaps):
+                if s.get("id") == snapshot_id or s.get("timestamp") == snapshot_id:
+                    found = idx
+                    break
+            if found is None:
+                return False, f"Snapshot '{snapshot_id}' was not found."
+            target_idx = found
+
+        snap = snaps[target_idx]
+        live_sysctls = read_all_tcp_sysctls()
+        cmds = self.build_restore_commands(snap, current_sysctls=live_sysctls)
         ok, out, err = run_privileged(" ; ".join(cmds))
         if not ok:
             return False, err or out or "Administrator authorization cancelled."
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+
+        # Unwind snapshots up through the restored point while keeping older baselines intact
+        remaining = snaps[target_idx + 1:]
+        self._save_all(remaining)
         return True, f"Restored settings captured {snap.get('timestamp', 'earlier')}."
 
 
 class TCPOptimizerEngine:
     """Thread-safe diagnostic, remediation, and sysctl tuning engine."""
 
-    def __init__(self, snapshot_manager=None):
+    def __init__(self, snapshot_manager=None, baseline_path=None):
         self.snapshots = snapshot_manager or SnapshotManager()
-        self.baseline_benchmark = None
+        self.baseline_path = Path(baseline_path) if baseline_path is not None else DEFAULT_BASELINE_PATH
         self._lock = threading.Lock()
+        self.baseline_data = self._load_persisted_baseline()
         self._gw_cache = (0.0, None, None)  # (monotonic_ts, gw_ip, gw_iface)
+        self._services_cache = (0.0, None)  # (monotonic_ts, services_list)
+        self._cancel_event = threading.Event()
+        self._active_procs = set()
+        self._busy_count = 0
+
+    def _load_persisted_baseline(self):
+        if not self.baseline_path.exists():
+            return None
+        try:
+            with open(self.baseline_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("metrics"), dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return None
+
+    @property
+    def baseline_benchmark(self):
+        return self.baseline_data.get("metrics") if self.baseline_data else None
+
+    def invalidate_caches(self):
+        with self._lock:
+            self._services_cache = (0.0, None)
+            self._gw_cache = (0.0, None, None)
+
+    def cancel_active_diagnostics(self):
+        """Signal active diagnostic/benchmark runners to abort and terminate child processes."""
+        self._cancel_event.set()
+        for proc in list(self._active_procs):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        return True
+
+    def _begin_diag_op(self):
+        with self._lock:
+            self._cancel_event.clear()
+            self._busy_count += 1
+            return self._cancel_event
+
+    def _end_diag_op(self):
+        with self._lock:
+            self._busy_count = max(0, self._busy_count - 1)
+
+    @property
+    def is_measuring(self):
+        return self._busy_count > 0
 
     # ------------------------------------------------------------------ #
     # State & Inspection
     # ------------------------------------------------------------------ #
+    def _read_persisted_profile_name(self):
+        if not os.path.exists(SCRIPT_INSTALL_PATH):
+            return None
+        try:
+            with open(SCRIPT_INSTALL_PATH, "r", encoding="utf-8") as fh:
+                for _ in range(5):
+                    line = fh.readline()
+                    if not line:
+                        break
+                    m = re.match(r"^#\s*Profile:\s*(.+)$", line.strip())
+                    if m:
+                        return m.group(1).strip()
+        except OSError:
+            pass
+        return None
+
     def get_persistence_status(self):
+        profile = self._read_persisted_profile_name()
         if os.path.exists(LAUNCH_DAEMON_PATH):
             ok, out, _ = run(["launchctl", "list", LAUNCH_DAEMON_LABEL], timeout=4)
-            return {"installed": True, "legacy": False, "path": LAUNCH_DAEMON_PATH, "detail": out if ok else ""}
+            return {
+                "installed": True,
+                "legacy": False,
+                "profile": profile,
+                "path": LAUNCH_DAEMON_PATH,
+                "detail": out if ok else "",
+            }
         if os.path.exists(LEGACY_LAUNCH_DAEMON_PATH):
             ok, out, _ = run(["launchctl", "list", LEGACY_LAUNCH_DAEMON_LABEL], timeout=4)
-            return {"installed": True, "legacy": True, "path": LEGACY_LAUNCH_DAEMON_PATH, "detail": out if ok else ""}
-        return {"installed": False, "legacy": False, "path": LAUNCH_DAEMON_PATH, "detail": ""}
+            return {
+                "installed": True,
+                "legacy": True,
+                "profile": profile,
+                "path": LEGACY_LAUNCH_DAEMON_PATH,
+                "detail": out if ok else "",
+            }
+        return {
+            "installed": False,
+            "legacy": False,
+            "profile": None,
+            "path": LAUNCH_DAEMON_PATH,
+            "detail": "",
+        }
 
-    def list_services_with_details(self):
+    def list_services_with_details(self, force_refresh=False, max_age=10.0):
+        now = time.monotonic()
+        with self._lock:
+            cached_ts, cached_val = self._services_cache
+            if not force_refresh and cached_val is not None and (now - cached_ts) < max_age:
+                return list(cached_val)
+
         with ThreadPoolExecutor(max_workers=3) as pre_pool:
             f_order = pre_pool.submit(run, ["networksetup", "-listnetworkserviceorder"], 8)
             f_if = pre_pool.submit(run, ["ifconfig"], 6)
@@ -521,6 +847,8 @@ class TCPOptimizerEngine:
 
         enabled = [s for s in parse_network_services(out) if s["enabled"]] if ok else []
         if not enabled:
+            with self._lock:
+                self._services_cache = (time.monotonic(), [])
             return []
 
         active_devs = _active_devices_from_ifconfig(if_out)
@@ -529,15 +857,19 @@ class TCPOptimizerEngine:
             name = svc["name"]
             dev = svc["device"]
             _, dns_out, _ = run(["networksetup", "-getdnsservers", name], timeout=4)
-            _, mtu_out, _ = run(["networksetup", "-getMTU", name], timeout=4)
+            mtu_out = ""
+            if dev:
+                _, mtu_out, _ = run(["networksetup", "-getMTU", name], timeout=4)
             dns_list = _parse_dns_servers_list(dns_out)
             dns_disp = "DHCP automatic" if dns_list == ["Empty"] else ", ".join(dns_list[:3])
-            mtu_int = _parse_mtu_int(mtu_out)
+            mtu_int = _parse_mtu_int(mtu_out) if dev else None
             is_active = bool(dev and dev in active_devs)
             is_primary = bool(dev and gw_iface and dev == gw_iface)
             if mtu_int and mtu_int > 0:
                 mtu_disp = f"{mtu_int} bytes"
-            elif not is_active and dev:
+            elif not dev:
+                mtu_disp = "Tunnel / virtual"
+            elif not is_active:
                 mtu_disp = "Inactive (unplugged)"
             else:
                 mtu_disp = mtu_out.strip() or "Standard (1500)"
@@ -552,20 +884,25 @@ class TCPOptimizerEngine:
             }
 
         with ThreadPoolExecutor(max_workers=min(6, len(enabled))) as pool:
-            return list(pool.map(inspect_one, enabled))
+            result = list(pool.map(inspect_one, enabled))
 
-    def get_full_state(self):
+        with self._lock:
+            self._services_cache = (time.monotonic(), result)
+        return list(result)
+
+    def get_full_state(self, force_refresh=False):
         with ThreadPoolExecutor(max_workers=3) as pool:
             f_sys = pool.submit(read_all_tcp_sysctls)
-            f_svc = pool.submit(self.list_services_with_details)
+            f_svc = pool.submit(self.list_services_with_details, force_refresh)
             f_per = pool.submit(self.get_persistence_status)
             sysctls = f_sys.result()
             services = f_svc.result()
             persistence = f_per.result()
 
+        b_metrics = self.baseline_benchmark
         baseline_findings = [
             {"key": k, "value": v}
-            for k, v in format_benchmark_findings(self.baseline_benchmark)
+            for k, v in format_benchmark_findings(b_metrics)
         ]
 
         return {
@@ -580,11 +917,12 @@ class TCPOptimizerEngine:
             "persistence": persistence,
             "snapshot": self.snapshots.summary(),
             "baseline_findings": baseline_findings,
+            "baseline_timestamp": self.baseline_data.get("timestamp") if self.baseline_data else None,
         }
 
     def _capture_snapshot_before_change(self, reason):
         sysctls = read_all_tcp_sysctls()
-        services = self.list_services_with_details()
+        services = self.list_services_with_details(force_refresh=True)
         return self.snapshots.save(reason=reason, sysctls=sysctls, services_detail=services)
 
     # ------------------------------------------------------------------ #
@@ -602,28 +940,36 @@ class TCPOptimizerEngine:
 
     def pulse(self):
         """Lightweight concurrent 1-packet ICMP sample for the 2-second waveform monitor."""
+        if self.is_measuring:
+            return {"skipped": True}
         gw_ip, gw_iface = self._get_cached_gateway()
 
         def ping_gw():
             if not gw_ip:
-                return None
-            ping_bin = "ping6" if ":" in gw_ip else "ping"
-            args = [ping_bin, "-c", "1", gw_ip] if ping_bin == "ping6" else ["ping", "-c", "1", "-W", "1000", gw_ip]
-            ok, out, _ = run(args, timeout=2)
-            return _parse_single_ping_rtt(out) if ok else None
+                return None, True
+            cmd = _build_ping_cmd(gw_ip, gw_iface, count=1, wait_ms=1000)
+            ok, out, _ = run(cmd, timeout=2)
+            rtt = _parse_single_ping_rtt(out) if ok else None
+            return rtt, (rtt is None)
 
         def ping_inet():
-            ok, out, _ = run(["ping", "-c", "1", "-W", "1000", "1.1.1.1"], timeout=2)
-            return _parse_single_ping_rtt(out) if ok else None
+            cmd = _build_ping_cmd("1.1.1.1", count=1, wait_ms=1000)
+            ok, out, _ = run(cmd, timeout=2)
+            rtt = _parse_single_ping_rtt(out) if ok else None
+            return rtt, (rtt is None)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_gw = pool.submit(ping_gw)
             f_in = pool.submit(ping_inet)
+            gw_ms, gw_lost = f_gw.result()
+            inet_ms, inet_lost = f_in.result()
             return {
                 "gw_ip": gw_ip,
                 "gw_iface": gw_iface,
-                "gw_ms": f_gw.result(),
-                "inet_ms": f_in.result(),
+                "gw_ms": gw_ms,
+                "inet_ms": inet_ms,
+                "gw_lost": gw_lost,
+                "inet_lost": inet_lost,
             }
 
     def probe_path(self):
@@ -655,20 +1001,20 @@ class TCPOptimizerEngine:
         def probe_gw():
             if not gw_ip:
                 return {"ip": None, "rtt_ms": None, "detail": "No default gateway", "status": "ERROR"}
-            ping_bin = "ping6" if ":" in gw_ip else "ping"
-            cmd = [ping_bin, "-c", "2", "-i", "0.15", gw_ip]
+            cmd = _build_ping_cmd(gw_ip, gw_iface, count=2, interval=0.15, wait_ms=1000)
             ok, out, _ = run(cmd, timeout=3)
             rtt = _parse_single_ping_rtt(out) if ok else None
-            status = "OK" if (rtt is not None and rtt < 20.0) else ("WARNING" if rtt is not None else "WARNING")
+            status = "OK" if (rtt is not None and rtt < 20.0) else "WARNING"
             return {
                 "ip": gw_ip,
                 "rtt_ms": rtt,
-                "detail": gw_ip,
+                "detail": gw_ip.split("%", 1)[0],
                 "status": status,
             }
 
         def probe_inet():
-            ok, out, _ = run(["ping", "-c", "2", "-i", "0.15", "1.1.1.1"], timeout=3)
+            cmd = _build_ping_cmd("1.1.1.1", count=2, interval=0.15, wait_ms=1000)
+            ok, out, _ = run(cmd, timeout=3)
             rtt = _parse_single_ping_rtt(out) if ok else None
             status = "OK" if (rtt is not None and rtt < 80.0) else ("WARNING" if rtt is not None else "ERROR")
             return {
@@ -711,50 +1057,50 @@ class TCPOptimizerEngine:
     # ------------------------------------------------------------------ #
     # Parallelized Diagnostic Collectors
     # ------------------------------------------------------------------ #
-    def collect_wifi(self, sysctls=None):
+    def collect_wifi(self, sysctls=None, cancel_event=None):
         if os.path.exists(AIRPORT_BIN):
             cmd = f"{AIRPORT_BIN} -I"
-            ok, out, err = run([AIRPORT_BIN, "-I"], timeout=10)
+            ok, out, err = run([AIRPORT_BIN, "-I"], timeout=10, cancel_event=cancel_event, proc_registry=self._active_procs)
         else:
             cmd = "system_profiler SPAirPortDataType"
-            ok, out, err = run(["system_profiler", "SPAirPortDataType"], timeout=15)
+            ok, out, err = run(["system_profiler", "SPAirPortDataType"], timeout=15, cancel_event=cancel_event, proc_registry=self._active_procs)
         live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
         return parse_wifi_output(ok, out, err, cmd=cmd, sysctls=live_sys), cmd
 
-    def collect_networkquality(self, sysctls=None):
+    def collect_networkquality(self, sysctls=None, cancel_event=None):
         cmd = "networkQuality -v"
-        ok, out, err = run(["networkQuality", "-v"], timeout=60)
+        ok, out, err = run(["networkQuality", "-v"], timeout=60, cancel_event=cancel_event, proc_registry=self._active_procs)
         live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
         return parse_networkquality_output(ok, out, err, cmd=cmd, sysctls=live_sys), cmd
 
-    def collect_ifconfig(self, sysctls=None, ifconfig_res=None):
+    def collect_ifconfig(self, sysctls=None, ifconfig_res=None, cancel_event=None):
         cmd = "ifconfig"
-        ok, out, err = ifconfig_res if ifconfig_res is not None else run(["ifconfig"], timeout=8)
+        ok, out, err = ifconfig_res if ifconfig_res is not None else run(["ifconfig"], timeout=8, cancel_event=cancel_event)
         live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
         return parse_ifconfig_output(ok, out, err, cmd=cmd, sysctls=live_sys), cmd
 
-    def collect_dns(self, sysctls=None):
+    def collect_dns(self, sysctls=None, cancel_event=None):
         has_dig = shutil.which("dig") is not None
 
         def run_primary():
             if has_dig:
                 c = "dig +tries=1 +time=3 example.com"
                 t0 = time.monotonic()
-                ok, out, err = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=6)
+                ok, out, err = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=6, cancel_event=cancel_event)
                 return c, ok, out, err, (time.monotonic() - t0) * 1000.0
             c = "nslookup example.com"
             t0 = time.monotonic()
-            ok, out, err = run(["nslookup", "example.com"], timeout=6)
+            ok, out, err = run(["nslookup", "example.com"], timeout=6, cancel_event=cancel_event)
             return c, ok, out, err, (time.monotonic() - t0) * 1000.0
 
         def run_comp():
             if not has_dig:
                 return False, None
-            c_ok, c_out, _ = run(["dig", "+tries=1", "+time=3", "@1.1.1.1", "example.com"], timeout=5)
+            c_ok, c_out, _ = run(["dig", "+tries=1", "+time=3", "@1.1.1.1", "example.com"], timeout=5, cancel_event=cancel_event)
             return c_ok, (c_out if c_ok else None)
 
         def run_scutil():
-            s_ok, s_out, _ = run(["scutil", "--dns"], timeout=5)
+            s_ok, s_out, _ = run(["scutil", "--dns"], timeout=5, cancel_event=cancel_event)
             return s_out if s_ok else None
 
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -777,18 +1123,19 @@ class TCPOptimizerEngine:
         )
         return report, cmd
 
-    def collect_ping(self, sysctls=None):
+    def collect_ping(self, sysctls=None, cancel_event=None):
         gw_ip, gw_iface = self._get_cached_gateway(max_age=5.0)
         inet_target = "1.1.1.1"
 
         def run_gw():
             if not gw_ip:
                 return False, "", "No default gateway"
-            ping_bin = "ping6" if ":" in gw_ip else "ping"
-            return run([ping_bin, "-c", "5", "-i", "0.2", gw_ip], timeout=8)
+            cmd = _build_ping_cmd(gw_ip, gw_iface, count=5, interval=0.2, wait_ms=1200)
+            return run(cmd, timeout=8, cancel_event=cancel_event, proc_registry=self._active_procs)
 
         def run_inet():
-            return run(["ping", "-c", "5", "-i", "0.2", inet_target], timeout=8)
+            cmd = _build_ping_cmd(inet_target, count=5, interval=0.2, wait_ms=1200)
+            return run(cmd, timeout=8, cancel_event=cancel_event, proc_registry=self._active_procs)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_gw = pool.submit(run_gw)
@@ -808,14 +1155,14 @@ class TCPOptimizerEngine:
             inet_target=inet_target,
         )
         gw_bin = "ping6" if gw_ip and ":" in gw_ip else "ping"
-        cmd = f"{gw_bin} -c 5 {gw_ip or '<none>'} ; ping -c 5 {inet_target}"
+        cmd = f"{gw_bin} -c 5 {_format_ping_target(gw_ip, gw_iface) or '<none>'} ; ping -c 5 {inet_target}"
         return report, cmd
 
-    def collect_tcp_stats(self, sysctls=None):
+    def collect_tcp_stats(self, sysctls=None, cancel_event=None):
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_in = pool.submit(run, ["netstat", "-in"], 8)
-            f_s = pool.submit(run, ["netstat", "-s", "-p", "tcp"], 8)
-            f_anv = pool.submit(run, ["netstat", "-anv", "-p", "tcp"], 8)
+            f_in = pool.submit(run, ["netstat", "-in"], 8, cancel_event)
+            f_s = pool.submit(run, ["netstat", "-s", "-p", "tcp"], 8, cancel_event)
+            f_anv = pool.submit(run, ["netstat", "-anv", "-p", "tcp"], 8, cancel_event)
             in_ok, in_out, in_err = f_in.result()
             s_ok, s_out, s_err = f_s.result()
             anv_ok, anv_out, anv_err = f_anv.result()
@@ -835,34 +1182,52 @@ class TCPOptimizerEngine:
         )
         return report, "netstat -in ; netstat -s -p tcp ; netstat -anv -p tcp"
 
-    def collect_pmtud(self, sysctls=None):
+    def collect_pmtud(self, sysctls=None, ifconfig_res=None, cancel_event=None):
         target = "1.1.1.1"
         probes = []
-        ok, out, err = run(["ping", "-D", "-c", "1", "-W", "1200", "-s", "1472", target], timeout=4)
+        ok, out, err = run(
+            ["ping", "-D", "-c", "1", "-W", "1200", "-s", "1472", target],
+            timeout=4,
+            cancel_event=cancel_event,
+            proc_registry=self._active_procs,
+        )
         probes.append((1472, ok, out, err))
-        if not ok:
+        if not ok and not (cancel_event and cancel_event.is_set()):
             lo, hi = 548, 1471
             while lo <= hi:
+                if cancel_event and cancel_event.is_set():
+                    break
                 mid = (lo + hi) // 2
                 p_ok, p_out, p_err = run(
                     ["ping", "-D", "-c", "1", "-W", "1000", "-s", str(mid), target],
                     timeout=4,
+                    cancel_event=cancel_event,
+                    proc_registry=self._active_procs,
                 )
                 probes.append((mid, p_ok, p_out, p_err))
                 if p_ok:
                     lo = mid + 1
                 else:
                     hi = mid - 1
+
+        iface_mtu = None
+        _, gw_iface = self._get_cached_gateway(max_age=10.0)
+        if gw_iface:
+            if_out = ifconfig_res[1] if ifconfig_res is not None else run(["ifconfig", gw_iface], timeout=3)[1]
+            m_mtu = re.search(rf"^{re.escape(gw_iface)}:\s*flags=\d+<[^>]+>\s*mtu\s*(\d+)", if_out or "", re.MULTILINE)
+            if m_mtu:
+                iface_mtu = int(m_mtu.group(1))
+
         live_sys = sysctls if sysctls is not None else read_all_tcp_sysctls()
-        report = parse_pmtud_output(probes, target=target, sysctls=live_sys)
+        report = parse_pmtud_output(probes, target=target, sysctls=live_sys, interface_mtu=iface_mtu)
         return report, f"ping -D -c 1 -s <size> {target}"
 
-    def collect_services(self, sysctls=None, ifconfig_res=None):
+    def collect_services(self, sysctls=None, ifconfig_res=None, cancel_event=None):
         with ThreadPoolExecutor(max_workers=4) as pool:
-            f_svc = pool.submit(run, ["networksetup", "-listnetworkserviceorder"], 8)
-            f_if = pool.submit(run, ["ifconfig"], 8) if ifconfig_res is None else None
-            f_prx = pool.submit(run, ["scutil", "--proxy"], 5)
-            f_nc = pool.submit(run, ["scutil", "--nc", "list"], 5)
+            f_svc = pool.submit(run, ["networksetup", "-listnetworkserviceorder"], 8, cancel_event)
+            f_if = pool.submit(run, ["ifconfig"], 8, cancel_event) if ifconfig_res is None else None
+            f_prx = pool.submit(run, ["scutil", "--proxy"], 5, cancel_event)
+            f_nc = pool.submit(run, ["scutil", "--nc", "list"], 5, cancel_event)
 
             ok, out, err = f_svc.result()
             _, if_out, _ = ifconfig_res if ifconfig_res is not None else f_if.result()
@@ -892,8 +1257,14 @@ class TCPOptimizerEngine:
         }
         if name not in dispatch:
             raise ValueError(f"Unknown diagnostic check: {name}")
-        rep, cmd = dispatch[name]()
-        return rep.to_dict(cmd=cmd)
+        cancel_ev = self._begin_diag_op()
+        try:
+            rep, cmd = dispatch[name](cancel_event=cancel_ev)
+            d = rep.to_dict(cmd=cmd)
+            d["check_id"] = name
+            return d
+        finally:
+            self._end_diag_op()
 
     def stream_all_checks(self, include_networkquality=True):
         """
@@ -902,116 +1273,153 @@ class TCPOptimizerEngine:
           concurrently so they complete in ~1.5–2.5s without saturating the link.
         - Phase 2: `networkQuality -v` afterward so throughput saturation never
           skews ping/DNS latency measurements.
+        - Phase 3: `synthesis` root-cause verdict across all collected reports.
         """
-        total = 8 if include_networkquality else 7
-        yield {
-            "type": "status",
-            "message": f"Running parallel link, DNS, ping, and MTU checks (0/{total})...",
-            "total": total,
-        }
-
-        sysctls = read_all_tcp_sysctls()
-        ifconfig_res = run(["ifconfig"], timeout=8)
-
-        fast_jobs = {
-            "ifconfig": lambda: self.collect_ifconfig(sysctls=sysctls, ifconfig_res=ifconfig_res),
-            "services": lambda: self.collect_services(sysctls=sysctls, ifconfig_res=ifconfig_res),
-            "dns": lambda: self.collect_dns(sysctls=sysctls),
-            "ping": lambda: self.collect_ping(sysctls=sysctls),
-            "pmtud": lambda: self.collect_pmtud(sysctls=sysctls),
-            "tcp_stats": lambda: self.collect_tcp_stats(sysctls=sysctls),
-            "wifi": lambda: self.collect_wifi(sysctls=sysctls),
-        }
-
-        collected = {}
-        with ThreadPoolExecutor(max_workers=len(fast_jobs)) as pool:
-            fut_map = {pool.submit(fn): key for key, fn in fast_jobs.items()}
-            for fut in as_completed(fut_map):
-                key = fut_map[fut]
-                try:
-                    rep, cmd = fut.result()
-                except Exception as exc:
-                    rep = DiagnosticReport(
-                        title=f"Check Error ({key})",
-                        status="ERROR",
-                        summary=str(exc),
-                        issues=[("ERROR", str(exc))],
-                        raw=str(exc),
-                    )
-                    cmd = key
-                collected[key] = rep
-                yield {"type": "report", "report": rep.to_dict(cmd=cmd)}
-
-        # Update Overview path strip from the freshly collected reports
-        wifi_meta = collected.get("wifi").meta if "wifi" in collected else {}
-        ping_meta = collected.get("ping").meta if "ping" in collected else {}
-        dns_meta = collected.get("dns").meta if "dns" in collected else {}
-        gw_stats = ping_meta.get("gw_stats") or {}
-        inet_stats = ping_meta.get("inet_stats") or {}
-
-        link_headline = wifi_meta.get("band") or ping_meta.get("gw_iface") or "Active"
-        link_detail_parts = [p for p in [wifi_meta.get("ssid"), wifi_meta.get("phy_mode")] if p and p != "<redacted>"]
-        yield {
-            "type": "hop",
-            "hop": {
-                "link": {
-                    "headline": link_headline,
-                    "detail": " · ".join(link_detail_parts) if link_detail_parts else "Primary interface",
-                    "status": collected["wifi"].status if "wifi" in collected and collected["wifi"].status != "INFO" else "OK",
-                },
-                "gateway": {
-                    "ip": ping_meta.get("gw_ip"),
-                    "rtt_ms": gw_stats.get("avg"),
-                    "detail": ping_meta.get("gw_ip") or "Default gateway",
-                    "status": collected["ping"].status if "ping" in collected else "OK",
-                },
-                "internet": {
-                    "rtt_ms": inet_stats.get("avg"),
-                    "detail": ping_meta.get("inet_target", "1.1.1.1"),
-                    "status": "OK" if (inet_stats.get("loss") == 0.0) else "WARNING",
-                },
-                "dns": {
-                    "ms": dns_meta.get("query_time_ms"),
-                    "detail": (dns_meta.get("dns_server") or "System resolver").split("#", 1)[0].split("%", 1)[0],
-                    "status": collected["dns"].status if "dns" in collected else "OK",
-                },
-            },
-        }
-
-        if include_networkquality:
+        cancel_ev = self._begin_diag_op()
+        try:
+            sequence = CHECK_SEQUENCE if include_networkquality else [c for c in CHECK_SEQUENCE if c != "networkquality"]
+            total = len(sequence)
             yield {
-                "type": "status",
-                "message": "Running networkQuality throughput & responsiveness test (8/8, ~20–30s)...",
+                "type": "init",
+                "sequence": sequence,
                 "total": total,
             }
-            nq_rep, nq_cmd = self.collect_networkquality(sysctls=sysctls)
-            yield {"type": "report", "report": nq_rep.to_dict(cmd=nq_cmd)}
+            yield {
+                "type": "status",
+                "message": f"Running parallel link, DNS, ping, and MTU checks (0/{total})",
+                "total": total,
+            }
+
+            sysctls = read_all_tcp_sysctls()
+            ifconfig_res = run(["ifconfig"], timeout=8, cancel_event=cancel_ev)
+
+            fast_jobs = {
+                "ifconfig": lambda: self.collect_ifconfig(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
+                "services": lambda: self.collect_services(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
+                "dns": lambda: self.collect_dns(sysctls=sysctls, cancel_event=cancel_ev),
+                "ping": lambda: self.collect_ping(sysctls=sysctls, cancel_event=cancel_ev),
+                "pmtud": lambda: self.collect_pmtud(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
+                "tcp_stats": lambda: self.collect_tcp_stats(sysctls=sysctls, cancel_event=cancel_ev),
+                "wifi": lambda: self.collect_wifi(sysctls=sysctls, cancel_event=cancel_ev),
+            }
+
+            collected = {}
+            report_dicts = []
+            with ThreadPoolExecutor(max_workers=len(fast_jobs)) as pool:
+                fut_map = {pool.submit(fn): key for key, fn in fast_jobs.items()}
+                for fut in as_completed(fut_map):
+                    if cancel_ev.is_set():
+                        break
+                    key = fut_map[fut]
+                    try:
+                        rep, cmd = fut.result()
+                    except Exception as exc:
+                        rep = DiagnosticReport(
+                            title=f"Check Error ({key})",
+                            status="ERROR",
+                            summary=str(exc),
+                            issues=[("ERROR", str(exc))],
+                            raw=str(exc),
+                        )
+                        cmd = key
+                    collected[key] = rep
+                    r_dict = rep.to_dict(cmd=cmd)
+                    r_dict["check_id"] = key
+                    report_dicts.append(r_dict)
+                    yield {"type": "report", "check_id": key, "report": r_dict}
+
+            if cancel_ev.is_set():
+                yield {"type": "cancelled", "message": "Diagnostic run stopped"}
+                return
+
+            # Update Overview path strip from freshly collected reports
+            wifi_meta = collected.get("wifi").meta if "wifi" in collected else {}
+            ping_meta = collected.get("ping").meta if "ping" in collected else {}
+            dns_meta = collected.get("dns").meta if "dns" in collected else {}
+            gw_stats = ping_meta.get("gw_stats") or {}
+            inet_stats = ping_meta.get("inet_stats") or {}
+
+            link_headline = wifi_meta.get("band") or ping_meta.get("gw_iface") or "Active"
+            link_detail_parts = [p for p in [wifi_meta.get("ssid"), wifi_meta.get("phy_mode")] if p and p != "<redacted>"]
+            yield {
+                "type": "hop",
+                "hop": {
+                    "link": {
+                        "headline": link_headline,
+                        "detail": " · ".join(link_detail_parts) if link_detail_parts else "Primary interface",
+                        "status": collected["wifi"].status if "wifi" in collected and collected["wifi"].status not in ("INFO", "WARNING") else "OK",
+                    },
+                    "gateway": {
+                        "ip": ping_meta.get("gw_ip"),
+                        "rtt_ms": gw_stats.get("avg"),
+                        "detail": (ping_meta.get("gw_ip") or "Default gateway").split("%", 1)[0],
+                        "status": collected["ping"].status if "ping" in collected else "OK",
+                    },
+                    "internet": {
+                        "rtt_ms": inet_stats.get("avg"),
+                        "detail": ping_meta.get("inet_target", "1.1.1.1"),
+                        "status": "OK" if (inet_stats.get("loss") == 0.0) else "WARNING",
+                    },
+                    "dns": {
+                        "ms": dns_meta.get("query_time_ms"),
+                        "detail": (dns_meta.get("dns_server") or "System resolver").split("#", 1)[0].split("%", 1)[0],
+                        "status": collected["dns"].status if "dns" in collected else "OK",
+                    },
+                },
+            }
+
+            # Emit interim synthesis before saturation test starts
+            interim = synthesize_diagnostics(report_dicts)
+            if interim:
+                yield {"type": "synthesis", "synthesis": interim}
+
+            if include_networkquality and not cancel_ev.is_set():
+                yield {
+                    "type": "status",
+                    "message": "Running networkQuality throughput & responsiveness test (8/8, ~20–30s)",
+                    "total": total,
+                }
+                nq_rep, nq_cmd = self.collect_networkquality(sysctls=sysctls, cancel_event=cancel_ev)
+                if cancel_ev.is_set():
+                    yield {"type": "cancelled", "message": "Diagnostic run stopped"}
+                    return
+                nq_dict = nq_rep.to_dict(cmd=nq_cmd)
+                nq_dict["check_id"] = "networkquality"
+                report_dicts.append(nq_dict)
+                yield {"type": "report", "check_id": "networkquality", "report": nq_dict}
+
+                final_syn = synthesize_diagnostics(report_dicts)
+                if final_syn:
+                    yield {"type": "synthesis", "synthesis": final_syn}
+        finally:
+            self._end_diag_op()
 
     # ------------------------------------------------------------------ #
-    # Benchmark Suite
+    # Benchmark Suite (Persisted Across Restarts & Reboots)
     # ------------------------------------------------------------------ #
-    def collect_benchmark_suite(self):
+    def collect_benchmark_suite(self, cancel_event=None):
         """Measure DNS + Ping in parallel first, then `networkQuality -v`."""
-        gw_ip, _ = self._get_cached_gateway(max_age=5.0)
+        gw_ip, gw_iface = self._get_cached_gateway(max_age=5.0)
         has_dig = shutil.which("dig") is not None
 
         def run_dns():
             t0 = time.monotonic()
             if has_dig:
-                ok, out, _ = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=6)
+                ok, out, _ = run(["dig", "+tries=1", "+time=3", "example.com"], timeout=6, cancel_event=cancel_event)
             else:
-                ok, out, _ = run(["nslookup", "example.com"], timeout=6)
+                ok, out, _ = run(["nslookup", "example.com"], timeout=6, cancel_event=cancel_event)
             return ok, out, (time.monotonic() - t0) * 1000.0
 
         def run_gw():
             if not gw_ip:
                 return False, ""
-            ping_bin = "ping6" if ":" in gw_ip else "ping"
-            ok, out, _ = run([ping_bin, "-c", "5", "-i", "0.2", gw_ip], timeout=8)
+            cmd = _build_ping_cmd(gw_ip, gw_iface, count=5, interval=0.2, wait_ms=1200)
+            ok, out, _ = run(cmd, timeout=8, cancel_event=cancel_event, proc_registry=self._active_procs)
             return ok, out
 
         def run_inet():
-            ok, out, _ = run(["ping", "-c", "5", "-i", "0.2", "1.1.1.1"], timeout=8)
+            cmd = _build_ping_cmd("1.1.1.1", count=5, interval=0.2, wait_ms=1200)
+            ok, out, _ = run(cmd, timeout=8, cancel_event=cancel_event, proc_registry=self._active_procs)
             return ok, out
 
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1022,7 +1430,10 @@ class TCPOptimizerEngine:
             gw_ok, gw_out = f_gw.result()
             inet_ok, inet_out = f_in.result()
 
-        nq_ok, nq_out, _ = run(["networkQuality", "-v"], timeout=60)
+        if cancel_event and cancel_event.is_set():
+            return {}
+
+        nq_ok, nq_out, _ = run(["networkQuality", "-v"], timeout=60, cancel_event=cancel_event, proc_registry=self._active_procs)
         return extract_benchmark_metrics(
             nq_ok=nq_ok,
             nq_out=nq_out,
@@ -1036,30 +1447,59 @@ class TCPOptimizerEngine:
         )
 
     def capture_baseline(self):
-        metrics = self.collect_benchmark_suite()
+        cancel_ev = self._begin_diag_op()
+        try:
+            metrics = self.collect_benchmark_suite(cancel_event=cancel_ev)
+            if cancel_ev.is_set():
+                return DiagnosticReport(
+                    title="Baseline Cancelled",
+                    status="INFO",
+                    summary="Baseline measurement was cancelled.",
+                )
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            payload = {"timestamp": ts, "metrics": metrics}
+            with self._lock:
+                self.baseline_data = payload if metrics else None
+            if metrics:
+                _write_private_json(self.baseline_path, payload)
+            findings = format_benchmark_findings(metrics)
+            return DiagnosticReport(
+                title="Baseline Benchmark Saved",
+                status="OK" if metrics else "WARNING",
+                summary=(
+                    f"Baseline captured at {ts}. Apply fixes or profiles, then run comparison."
+                    if metrics
+                    else "No benchmark metrics could be captured."
+                ),
+                findings=findings,
+                raw=format_benchmark_raw(metrics, label="Baseline"),
+            )
+        finally:
+            self._end_diag_op()
+
+    def clear_baseline(self):
         with self._lock:
-            self.baseline_benchmark = metrics
-        findings = format_benchmark_findings(metrics)
-        rep = DiagnosticReport(
-            title="Baseline Benchmark Saved",
-            status="OK" if metrics else "WARNING",
-            summary=(
-                "Baseline captured. Apply fixes or tuning profiles, then compare against baseline."
-                if metrics
-                else "No benchmark metrics could be captured."
-            ),
-            findings=findings,
-            raw=format_benchmark_raw(metrics, label="Baseline"),
-        )
-        return rep
+            self.baseline_data = None
+        if self.baseline_path.exists():
+            try:
+                self.baseline_path.unlink()
+            except OSError:
+                pass
+        return True, "Cleared saved benchmark baseline."
 
     def compare_to_baseline(self):
         with self._lock:
             baseline = dict(self.baseline_benchmark) if self.baseline_benchmark else None
         if not baseline:
             raise ValueError("Capture a baseline benchmark first before running comparison.")
-        after = self.collect_benchmark_suite()
-        return compare_benchmarks(baseline, after)
+        cancel_ev = self._begin_diag_op()
+        try:
+            after = self.collect_benchmark_suite(cancel_event=cancel_ev)
+            if cancel_ev.is_set():
+                raise ValueError("Comparison run cancelled.")
+            return compare_benchmarks(baseline, after)
+        finally:
+            self._end_diag_op()
 
     # ------------------------------------------------------------------ #
     # Tuning, Quick Fixes & Persistence Actions
@@ -1074,7 +1514,7 @@ class TCPOptimizerEngine:
             return True, f"All supported parameters in '{name}' are already active."
 
         self._capture_snapshot_before_change(f"Apply profile: {name}")
-        all_ok, applied, failed, raw = apply_sysctl_values(diff)
+        all_ok, applied, failed, raw = apply_sysctl_values(diff, current_sysctls=current)
         if all_ok:
             return True, f"Applied '{name}' ({len(applied)} parameter{'s' if len(applied) != 1 else ''} updated)."
         if applied:
@@ -1094,7 +1534,7 @@ class TCPOptimizerEngine:
             return True, "No parameter values differed from live kernel settings."
 
         self._capture_snapshot_before_change("Manual sysctl parameter update")
-        all_ok, applied, failed, raw = apply_sysctl_values(diff)
+        all_ok, applied, failed, raw = apply_sysctl_values(diff, current_sysctls=current)
         if all_ok:
             return True, f"Updated {len(applied)} parameter{'s' if len(applied) != 1 else ''}: {', '.join(applied)}."
         if applied:
@@ -1102,7 +1542,7 @@ class TCPOptimizerEngine:
         return False, f"Failed to apply parameters: {raw}"
 
     def _resolve_target_service(self, service_name=None):
-        services = self.list_services_with_details()
+        services = self.list_services_with_details(force_refresh=True)
         if not services:
             return None, services
         if service_name:
@@ -1139,6 +1579,7 @@ class TCPOptimizerEngine:
             "dscacheutil -flushcache && (killall -HUP mDNSResponder || true)"
         )
         ok, out, err = run_privileged(cmd)
+        self.invalidate_caches()
         if not ok:
             return False, err or out or "Failed to update DNS servers."
         label = "DHCP automatic" if servers == ["Empty"] else ", ".join(servers[:2])
@@ -1172,6 +1613,7 @@ class TCPOptimizerEngine:
         if sync_mss:
             cmds.append(f"(sysctl -w net.inet.tcp.mssdflt={mss} >/dev/null 2>&1 || true)")
         ok, out, err = run_privileged(" && ".join(cmds))
+        self.invalidate_caches()
         if not ok:
             return False, err or out or "Failed to set MTU (hardware may not support custom MTU)."
         mss_note = f" and net.inet.tcp.mssdflt={mss}" if sync_mss else ""
@@ -1192,12 +1634,13 @@ class TCPOptimizerEngine:
             return False, "Select a physical network service (such as en0) to renew DHCP."
 
         ok, out, err = run_privileged(f"ipconfig set {shlex.quote(device)} DHCP")
+        self.invalidate_caches()
         if ok:
             return True, f"Requested fresh DHCP lease on {label}."
         return False, err or out or "Failed to renew DHCP lease."
 
     def fix_prioritize_ethernet(self):
-        services = self.list_services_with_details()
+        services = self.list_services_with_details(force_refresh=True)
         if not services:
             return False, "No enabled macOS network services found."
 
@@ -1231,15 +1674,35 @@ class TCPOptimizerEngine:
         )
         args = " ".join(shlex.quote(n) for n in new_order)
         ok, out, err = run_privileged(f"networksetup -ordernetworkservices {args}")
+        self.invalidate_caches()
         if ok:
             return True, f"Updated service priority: {' -> '.join(new_order[:4])}."
         return False, err or out or "Failed to reorder network services."
 
     def install_persistence(self, preset_name):
-        if preset_name not in PRESETS:
+        if preset_name == "Current live values":
+            live = read_all_tcp_sysctls()
+            raw_map = {}
+            for k, v in live.items():
+                if v is not None:
+                    try:
+                        raw_map[k] = int(v)
+                    except ValueError:
+                        pass
+            if not raw_map:
+                return False, "Unable to read live sysctl parameters."
+            values = order_sysctl_writes(raw_map)
+        elif preset_name in PRESETS:
+            values = order_sysctl_writes(PRESETS[preset_name] or MACOS_DEFAULTS)
+        else:
             return False, f"Unknown profile: {preset_name}"
-        values = order_sysctl_writes(PRESETS[preset_name] or MACOS_DEFAULTS)
-        script_lines = ["#!/bin/sh"] + [f"sysctl -w {k}={int(v)} || true" for k, v in values.items()]
+
+        safe_comment = re.sub(r"[\r\n]", " ", preset_name)
+        script_lines = [
+            "#!/bin/sh",
+            f"# Profile: {safe_comment}",
+            *[f"sysctl -w {k}={int(v)} || true" for k, v in values.items()],
+        ]
         script_content = "\n".join(script_lines) + "\n"
 
         plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1328,7 +1791,6 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):
-            # Silence per-request stdout noise (especially 2s pulse polling)
             return
 
         def _send_json(self, status_code, payload):
@@ -1371,6 +1833,7 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
         def do_GET(self):
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
 
             if path == "/":
                 html_doc = render_app_html(token, engine.get_full_state()).encode("utf-8")
@@ -1402,7 +1865,8 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 return
 
             if path == "/api/state":
-                self._send_json(HTTPStatus.OK, {"ok": True, "state": engine.get_full_state()})
+                fresh = qs.get("fresh", ["0"])[0] == "1"
+                self._send_json(HTTPStatus.OK, {"ok": True, "state": engine.get_full_state(force_refresh=fresh)})
             elif path == "/api/path-probe":
                 self._send_json(HTTPStatus.OK, {"ok": True, "hop": engine.probe_path()})
             elif path == "/api/pulse":
@@ -1434,8 +1898,8 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                         line = (json.dumps(event) + "\n").encode("utf-8")
                         self.wfile.write(line)
                         self.wfile.flush()
-                except BrokenPipeError:
-                    pass
+                except (BrokenPipeError, ConnectionResetError):
+                    engine.cancel_active_diagnostics()
                 return
 
             try:
@@ -1444,12 +1908,28 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Invalid JSON: {exc}"})
                 return
 
+            if path == "/api/diag/cancel":
+                engine.cancel_active_diagnostics()
+                self._send_json(HTTPStatus.OK, {"ok": True, "message": "Stopped active diagnostic checks."})
+                return
+
             if path.startswith("/api/diag/"):
                 check_name = path.split("/api/diag/", 1)[1]
                 try:
                     rep_dict = engine.run_check_by_name(check_name)
                     self._send_json(HTTPStatus.OK, {"ok": True, "report": rep_dict})
                 except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/bdp":
+                try:
+                    rec = calculate_bdp_recommendation(
+                        body.get("bandwidth_mbps", 500),
+                        body.get("rtt_ms", 20),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "bdp": rec})
+                except (TypeError, ValueError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
@@ -1508,9 +1988,10 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 return
 
             if path == "/api/snapshot/restore":
-                ok, msg = engine.snapshots.restore()
+                ok, msg = engine.snapshots.restore(snapshot_id=body.get("id"))
+                engine.invalidate_caches()
                 code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
-                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state(force_refresh=True)})
                 return
 
             if path == "/api/action":
@@ -1522,6 +2003,11 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
             if path == "/api/benchmark/baseline":
                 rep = engine.capture_baseline()
                 self._send_json(HTTPStatus.OK, {"ok": True, "report": rep.to_dict(), "state": engine.get_full_state()})
+                return
+
+            if path == "/api/benchmark/clear":
+                ok, msg = engine.clear_baseline()
+                self._send_json(HTTPStatus.OK, {"ok": ok, "message": msg, "state": engine.get_full_state()})
                 return
 
             if path == "/api/benchmark/compare":
@@ -1563,14 +2049,26 @@ def run_cli(args):
             print(rep.format_text(cmd=rep_dict["cmd"], include_raw=args.raw))
         return 0
 
-    reports = []
+    reports_by_id = {}
+    synthesis = None
     for event in engine.stream_all_checks(include_networkquality=args.full):
         if event["type"] == "report":
-            reports.append(event["report"])
+            reports_by_id[event["check_id"]] = event["report"]
+        elif event["type"] == "synthesis":
+            synthesis = event["synthesis"]
+
+    ordered_reports = [reports_by_id[cid] for cid in CHECK_SEQUENCE if cid in reports_by_id]
 
     if args.json:
-        print(json.dumps({"sysctls": sysctls, "reports": reports}, indent=2))
+        print(json.dumps({"sysctls": sysctls, "synthesis": synthesis, "reports": ordered_reports}, indent=2))
         return 0
+
+    if synthesis:
+        print("Path Diagnosis")
+        print("-" * 72)
+        print(f"  [{synthesis['status']}] {synthesis['headline']}")
+        print(f"  {synthesis['detail']}")
+        print()
 
     print("Kernel TCP/UDP Parameters")
     print("-" * 72)
@@ -1581,7 +2079,7 @@ def run_cli(args):
         print(f"  {key:34s} = {str(val if val is not None else 'unavailable'):>10s}{tag}  [{meta['label']}]")
     print()
 
-    for r in reports:
+    for r in ordered_reports:
         rep = DiagnosticReport(
             title=r["title"],
             status=r["status"],
@@ -1596,16 +2094,13 @@ def run_cli(args):
 
 
 def parse_args(argv=None):
-    # Filter macOS Finder / py2app `-psn_0_...` process serial number argument
     cleaned = [a for a in (argv if argv is not None else sys.argv[1:]) if not a.startswith("-psn_")]
     parser = argparse.ArgumentParser(
         description="macOS network diagnostic, remediation, and TCP/UDP tuning tool."
     )
     parser.add_argument("--cli", action="store_true", help="Run diagnostics in terminal and exit.")
     parser.add_argument("--full", action="store_true", help="Include networkQuality saturation test in --cli mode.")
-    parser.add_argument("--check", choices=[
-        "wifi", "ifconfig", "services", "dns", "ping", "pmtud", "tcp_stats", "networkquality"
-    ], help="Run a single check in --cli mode.")
+    parser.add_argument("--check", choices=CHECK_SEQUENCE, help="Run a single check in --cli mode.")
     parser.add_argument("--raw", action="store_true", help="Include raw CLI output in --cli text reports.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output in --cli mode.")
     parser.add_argument("--browser", action="store_true", help="Open UI in default browser instead of native WKWebView.")
@@ -1643,6 +2138,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
+        engine.cancel_active_diagnostics()
         server.shutdown()
         server.server_close()
 

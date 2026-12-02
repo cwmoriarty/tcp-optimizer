@@ -25,7 +25,10 @@ from tcp_optimizer import (
     MACOS_DEFAULTS,
     SnapshotManager,
     TCPOptimizerEngine,
+    _build_ping_cmd,
+    _parse_single_ping_rtt,
     create_http_server,
+    order_sysctl_writes,
     parse_batch_sysctl_output,
     prepare_sysctl_diff,
 )
@@ -70,6 +73,95 @@ class TestSysctlAndSnapshots(unittest.TestCase):
             prepare_sysctl_diff({"net.inet.tcp.sendspace": "not-an-int"}, current_sysctls=live)
         with self.assertRaises(ValueError):
             prepare_sysctl_diff({"net.inet.tcp.win_scale_factor": 99}, current_sysctls=live)
+
+    def test_order_sysctl_writes_bidirectional_for_xnu_sbreserve(self):
+        # Raising ceiling: maxsockbuf must precede child buffers
+        raising = order_sysctl_writes(
+            {
+                "net.inet.tcp.sendspace": 524288,
+                "net.inet.tcp.autorcvbufmax": 16777216,
+                "kern.ipc.maxsockbuf": 33554432,
+            },
+            current_sysctls={"kern.ipc.maxsockbuf": "8388608"},
+        )
+        self.assertEqual(
+            list(raising.keys()),
+            ["kern.ipc.maxsockbuf", "net.inet.tcp.autorcvbufmax", "net.inet.tcp.sendspace"],
+        )
+
+        # Lowering ceiling (e.g. High-Throughput -> macOS Default): child buffers must drop BEFORE maxsockbuf
+        lowering = order_sysctl_writes(
+            {
+                "kern.ipc.maxsockbuf": 8388608,
+                "net.inet.tcp.autorcvbufmax": 4194304,
+                "net.inet.tcp.sendspace": 131072,
+            },
+            current_sysctls={"kern.ipc.maxsockbuf": "33554432"},
+        )
+        self.assertEqual(
+            list(lowering.keys()),
+            ["net.inet.tcp.sendspace", "net.inet.tcp.autorcvbufmax", "kern.ipc.maxsockbuf"],
+        )
+
+    def test_prepare_sysctl_diff_auto_raises_maxsockbuf_and_rejects_explicit_conflict(self):
+        live = {k: str(v) for k, v in MACOS_DEFAULTS.items()}
+        # Live maxsockbuf is 8 MB; requesting 16 MB autorcvbufmax auto-raises maxsockbuf to 32 MB first
+        diff = prepare_sysctl_diff({"net.inet.tcp.autorcvbufmax": 16777216}, current_sysctls=live)
+        self.assertEqual(list(diff.keys()), ["kern.ipc.maxsockbuf", "net.inet.tcp.autorcvbufmax"])
+        self.assertEqual(diff["kern.ipc.maxsockbuf"], 33554432)
+
+        # Explicit maxsockbuf smaller than requested child buffer raises ValueError
+        with self.assertRaises(ValueError):
+            prepare_sysctl_diff(
+                {"kern.ipc.maxsockbuf": 4194304, "net.inet.tcp.autorcvbufmax": 8388608},
+                current_sysctls=live,
+            )
+
+    def test_ipv6_link_local_ping_command_and_avg_rtt_parser(self):
+        cmd_v6 = _build_ping_cmd("fe80::1", iface="en0", count=2, interval=0.15, wait_ms=1000)
+        self.assertEqual(cmd_v6[0], "ping6")
+        self.assertIn("-X", cmd_v6)
+        self.assertEqual(cmd_v6[-1], "fe80::1%en0")
+
+        cmd_v4 = _build_ping_cmd("192.168.1.1", iface="en0", count=1, wait_ms=1000)
+        self.assertEqual(cmd_v4, ["ping", "-c", "1", "-W", "1000", "192.168.1.1"])
+
+        multi_out = (
+            "64 bytes from fe80::1%en0: icmp_seq=0 hlim=64 time=9.400 ms\n"
+            "64 bytes from fe80::1%en0: icmp_seq=1 hlim=64 time=1.600 ms\n"
+            "round-trip min/avg/max/std-dev = 1.600/5.500/9.400/3.900 ms\n"
+        )
+        self.assertAlmostEqual(_parse_single_ping_rtt(multi_out), 5.5)
+
+    def test_snapshot_manager_multi_ring_and_selective_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_file = Path(tmp) / "snapshots.json"
+            mgr = SnapshotManager(path=snap_file)
+            for label in ("Baseline 1", "Change 2", "Change 3"):
+                mgr.save(
+                    reason=label,
+                    sysctls={"net.inet.tcp.sendspace": "131072", "kern.ipc.maxsockbuf": "8388608"},
+                    services_detail=[{"name": "Wi-Fi", "device": "en0", "dns_raw_list": ["Empty"], "mtu_int": 1500}],
+                )
+
+            summary = mgr.summary()
+            self.assertEqual(summary["count"], 3)
+            self.assertEqual([h["reason"] for h in summary["history"]], ["Change 3", "Change 2", "Baseline 1"])
+
+            mid_id = summary["history"][1]["id"]
+            with mock.patch.object(tcp_optimizer, "run_privileged", return_value=(True, "", "")):
+                ok, _ = mgr.restore(snapshot_id=mid_id)
+                self.assertTrue(ok)
+
+            # Restoring Change 2 unwinds Change 3 and Change 2, preserving older Baseline 1
+            after_mid = mgr.summary()
+            self.assertEqual(after_mid["count"], 1)
+            self.assertEqual(after_mid["reason"], "Baseline 1")
+
+            with mock.patch.object(tcp_optimizer, "run_privileged", return_value=(True, "", "")):
+                ok2, _ = mgr.restore()
+                self.assertTrue(ok2)
+            self.assertFalse(snap_file.exists())
 
     def test_snapshot_manager_save_permissions_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,22 +214,25 @@ class TestLoopbackServerAndUI(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.baseline_file = Path(self.tmp.name) / "baseline.json"
         self.engine = TCPOptimizerEngine(
-            snapshot_manager=SnapshotManager(path=Path(self.tmp.name) / "snap.json")
+            snapshot_manager=SnapshotManager(path=Path(self.tmp.name) / "snap.json"),
+            baseline_path=self.baseline_file,
         )
         # Stub out live OS subprocess calls on the engine so tests run fast on macOS & Linux CI
-        self.engine.get_full_state = lambda: {
-            "app_version": "2.0.0",
+        self.engine.get_full_state = lambda force_refresh=False: {
+            "app_version": "2.1.0",
             "is_macos": True,
             "platform_version": "15.0",
             "tcp_keys": tcp_optimizer.TCP_KEYS,
             "presets": tcp_optimizer.PRESETS,
             "macos_defaults": tcp_optimizer.MACOS_DEFAULTS,
             "sysctls": {k: str(v) for k, v in tcp_optimizer.MACOS_DEFAULTS.items()},
-            "services": [{"name": "Wi-Fi", "device": "en0", "enabled": True, "port": "Wi-Fi", "dns": "1.1.1.1", "mtu": "1500 bytes"}],
-            "persistence": {"installed": False, "legacy": False, "path": "", "detail": ""},
+            "services": [{"name": "Wi-Fi", "device": "en0", "enabled": True, "active": True, "primary": True, "port": "Wi-Fi", "dns": "1.1.1.1", "mtu": "1500 bytes"}],
+            "persistence": {"installed": False, "legacy": False, "profile": None, "path": "", "detail": ""},
             "snapshot": None,
             "baseline_findings": [],
+            "baseline_timestamp": self.engine.baseline_data.get("timestamp") if self.engine.baseline_data else None,
         }
         self.server, self.token = create_http_server(self.engine, host="127.0.0.1", port=0, session_token="test-secret-token")
         self.port = self.server.server_address[1]
@@ -166,6 +261,11 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         self.assertIn('<dialog id="restore-dialog" closedby="any"', html_doc)
         self.assertNotIn('role="dialog"', html_doc)
         self.assertNotIn("aria-modal", html_doc)
+        # Semantic <search>, table <caption>, skip link to #view-title, and :user-invalid validation
+        self.assertIn("<search", html_doc)
+        self.assertIn('<caption class="visually-hidden">', html_doc)
+        self.assertIn('href="#view-title"', html_doc)
+        self.assertIn(":user-invalid", html_doc)
         # Single h1 inside <main>
         main_part = html_doc.split("<main", 1)[1].split("</main>", 1)[0]
         self.assertEqual(len(re.findall(r"<h1\b", main_part)), 1)
@@ -202,7 +302,65 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         with urlopen(req_ok, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(data["ok"])
-            self.assertEqual(data["state"]["app_version"], "2.0.0")
+            self.assertEqual(data["state"]["app_version"], "2.1.0")
+
+    def test_api_bdp_cancel_and_persistent_baseline_lifecycle(self):
+        headers = {
+            "X-Session-Token": self.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        # 1. POST /api/bdp
+        req_bdp = Request(
+            f"{self.base_url}/api/bdp",
+            data=json.dumps({"bandwidth_mbps": 500, "rtt_ms": 24}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(req_bdp, timeout=5) as resp:
+            bdp_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(bdp_res["ok"])
+            self.assertEqual(bdp_res["bdp"]["bdp_bytes"], 1500000)
+            self.assertIn("kern.ipc.maxsockbuf", bdp_res["bdp"]["recommended"])
+
+        # 2. POST /api/diag/cancel
+        req_cancel = Request(
+            f"{self.base_url}/api/diag/cancel",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(req_cancel, timeout=5) as resp:
+            cancel_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(cancel_res["ok"])
+
+        # 3. Persistent baseline reload across engine restarts + POST /api/benchmark/clear
+        with mock.patch.object(
+            self.engine,
+            "collect_benchmark_suite",
+            return_value={"downlink_mbps": 450.0, "dns_ms": 11.0},
+        ):
+            rep = self.engine.capture_baseline()
+            self.assertEqual(rep.status, "OK")
+            self.assertTrue(self.baseline_file.exists())
+            self.assertEqual(stat.S_IMODE(os.stat(self.baseline_file).st_mode), 0o600)
+
+        reloaded = TCPOptimizerEngine(
+            snapshot_manager=SnapshotManager(path=Path(self.tmp.name) / "snap.json"),
+            baseline_path=self.baseline_file,
+        )
+        self.assertEqual(reloaded.baseline_benchmark, {"downlink_mbps": 450.0, "dns_ms": 11.0})
+
+        req_clear = Request(
+            f"{self.base_url}/api/benchmark/clear",
+            data=b"{}",
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(req_clear, timeout=5) as resp:
+            clear_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(clear_res["ok"])
+        self.assertFalse(self.baseline_file.exists())
 
     def test_render_app_html_escapes_script_breakout_sequences(self):
         rendered = render_app_html('tok"en', {"evil": "</script><script>alert(1)</script>"})

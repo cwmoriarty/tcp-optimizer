@@ -4,7 +4,7 @@ Native macOS WKWebView host and zero-dependency web UI for TCP Optimizer.
 Provides:
 - `render_app_html(session_token, initial_state)`: Complete single-page UI
   built with semantic HTML, layered CSS (`milkweed.app` green + graphite
-  telemetry palette, light/dark support), and vanilla JS.
+  telemetry palette, FOUC-free light/dark support), and vanilla JS.
 - `launch_ui(url, prefer_browser=False)`: Compiles and caches a small native
   macOS Cocoa/WKWebView window host via `/usr/bin/swiftc` when available,
   falling back cleanly to the system web browser.
@@ -14,11 +14,11 @@ import hashlib
 import html
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import webbrowser
-from pathlib import Path
 
 CACHE_DIR = Path.home() / "Library" / "Caches" / "com.cwmoriarty.tcpoptimizer"
 
@@ -42,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
-        let rect = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let rect = NSRect(x: 0, y: 0, width: 1240, height: 820)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             defer: false
         )
         window.title = "TCP Optimizer"
-        window.minSize = NSSize(width: 900, height: 600)
+        window.minSize = NSSize(width: 920, height: 600)
         window.setFrameAutosaveName("TCPOptimizerMainWindow")
         if !window.setFrameUsingName("TCPOptimizerMainWindow") {
             window.center()
@@ -81,7 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
-        // Application Menu
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
@@ -110,7 +109,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         )
         appMenuItem.submenu = appMenu
 
-        // Edit Menu (required for Cmd+C / Cmd+V / Cmd+A in WKWebView)
         let editMenuItem = NSMenuItem()
         mainMenu.addItem(editMenuItem)
         let editMenu = NSMenu(title: "Edit")
@@ -120,7 +118,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 
-        // View Menu
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "View")
@@ -133,7 +130,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         viewMenu.addItem(reloadItem)
         viewMenuItem.submenu = viewMenu
 
-        // Window Menu
         let winMenuItem = NSMenuItem()
         mainMenu.addItem(winMenuItem)
         let winMenu = NSMenu(title: "Window")
@@ -177,7 +173,6 @@ def ensure_native_host_binary():
 
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        # Prune stale binaries from earlier hashes
         for old in CACHE_DIR.glob("TCPOptimizerHost-*"):
             if old.name != bin_name:
                 try:
@@ -231,10 +226,18 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const savedScheme = localStorage.getItem("color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch {}
+  </script>
   <meta name="session-token" content="__SESSION_TOKEN__">
-  <title>TCP Optimizer</title>
+  <title>Overview — TCP Optimizer</title>
   <style>
     @layer reset, tokens, base, layout, components, utilities;
 
@@ -248,13 +251,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         padding: 0;
       }
       body :where(
-        div, section, article, aside, header, footer, nav, main, form,
-        button, input, select, details, summary, table, thead, tbody, tr, th, td,
+        div, section, article, aside, header, footer, nav, main, form, search,
+        button, input, select, details, summary, table, caption, thead, tbody, tr, th, td,
         pre, code, span, label, ul, li, dl, dt, dd, svg
       ) {
         box-sizing: border-box;
       }
-      ul[role="list"] {
+      nav ul {
         list-style: none;
       }
       button, input, select {
@@ -270,55 +273,63 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       :root {
         color-scheme: light dark;
 
-        /* Fallback light tokens */
+        &:has(> head > meta[name="color-scheme"][content="dark"]) {
+          color-scheme: dark;
+        }
+        &:has(> head > meta[name="color-scheme"][content="light"]) {
+          color-scheme: light;
+        }
+
+        /* Fallback light tokens (graphite ramp + milkweed.app green) */
         --bg: #f4f4f5;
         --surface: #ffffff;
         --surface-subtle: #fafafa;
-        --surface-raised: #ededf0;
+        --surface-raised: #ececef;
         --ink: #141416;
         --ink-secondary: #52525b;
-        --ink-muted: #71717a;
-        --border: rgba(20, 20, 22, 0.09);
-        --border-strong: rgba(20, 20, 22, 0.17);
+        --ink-muted: #686870;
+        --border: rgba(20, 20, 22, 0.08);
+        --border-strong: rgba(20, 20, 22, 0.16);
+        --control-border: #767676;
 
-        /* milkweed.app ecosystem green */
         --accent: #2d6a4f;
         --accent-hover: #23533d;
         --accent-tint: rgba(45, 106, 79, 0.11);
         --accent-ink: #ffffff;
 
-        /* Semantic status colors */
         --ok: #2d6a4f;
         --ok-tint: rgba(45, 106, 79, 0.11);
         --warn: #b45309;
         --warn-tint: rgba(180, 83, 9, 0.11);
         --err: #b91c1c;
-        --err-tint: rgba(185, 28, 28, 0.11);
+        --err-tint: rgba(185, 28, 28, 0.10);
         --info: #52525b;
         --info-tint: rgba(82, 82, 91, 0.10);
 
         --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
-        --shadow-lg: 0 18px 42px rgba(0, 0, 0, 0.18);
+        --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.16);
 
         --radius-sm: 6px;
         --radius-md: 8px;
-        --radius-lg: 10px;
+        --radius-lg: 12px;
 
+        --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
         --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
         --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
       }
 
       @media (prefers-color-scheme: dark) {
         :root {
-          --bg: #0f0f10;
-          --surface: #161618;
-          --surface-subtle: #121214;
-          --surface-raised: #1f1f22;
+          --bg: #141415;
+          --surface: #19191b;
+          --surface-subtle: #0f0f10;
+          --surface-raised: #232326;
           --ink: #ededef;
           --ink-secondary: #a1a1aa;
-          --ink-muted: #71717a;
+          --ink-muted: #8b8b93;
           --border: rgba(255, 255, 255, 0.08);
-          --border-strong: rgba(255, 255, 255, 0.16);
+          --border-strong: rgba(255, 255, 255, 0.15);
+          --control-border: #5c5c66;
 
           --accent: #74c69d;
           --accent-hover: #8fd4b2;
@@ -334,22 +345,23 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           --info: #a1a1aa;
           --info-tint: rgba(161, 161, 170, 0.12);
 
-          --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-          --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.55);
+          --shadow-sm: none;
+          --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.56);
         }
       }
 
       @supports (color: light-dark(white, black)) {
         :root {
-          --bg: light-dark(#f4f4f5, #0f0f10);
-          --surface: light-dark(#ffffff, #161618);
-          --surface-subtle: light-dark(#fafafa, #121214);
-          --surface-raised: light-dark(#ededf0, #1f1f22);
+          --bg: light-dark(#f4f4f5, #141415);
+          --surface: light-dark(#ffffff, #19191b);
+          --surface-subtle: light-dark(#fafafa, #0f0f10);
+          --surface-raised: light-dark(#ececef, #232326);
           --ink: light-dark(#141416, #ededef);
           --ink-secondary: light-dark(#52525b, #a1a1aa);
-          --ink-muted: light-dark(#71717a, #71717a);
-          --border: light-dark(rgba(20, 20, 22, 0.09), rgba(255, 255, 255, 0.08));
-          --border-strong: light-dark(rgba(20, 20, 22, 0.17), rgba(255, 255, 255, 0.16));
+          --ink-muted: light-dark(#686870, #8b8b93);
+          --border: light-dark(rgba(20, 20, 22, 0.08), rgba(255, 255, 255, 0.08));
+          --border-strong: light-dark(rgba(20, 20, 22, 0.16), rgba(255, 255, 255, 0.15));
+          --control-border: light-dark(#767676, #5c5c66);
 
           --accent: light-dark(#2d6a4f, #74c69d);
           --accent-hover: light-dark(#23533d, #8fd4b2);
@@ -361,60 +373,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           --warn: light-dark(#b45309, #f59e0b);
           --warn-tint: light-dark(rgba(180, 83, 9, 0.11), rgba(245, 158, 11, 0.14));
           --err: light-dark(#b91c1c, #f87171);
-          --err-tint: light-dark(rgba(185, 28, 28, 0.11), rgba(248, 113, 113, 0.14));
+          --err-tint: light-dark(rgba(185, 28, 28, 0.10), rgba(248, 113, 113, 0.14));
           --info: light-dark(#52525b, #a1a1aa);
           --info-tint: light-dark(rgba(82, 82, 91, 0.10), rgba(161, 161, 170, 0.12));
         }
-      }
-
-      :root[data-theme="light"] {
-        color-scheme: light;
-        --bg: #f4f4f5;
-        --surface: #ffffff;
-        --surface-subtle: #fafafa;
-        --surface-raised: #ededf0;
-        --ink: #141416;
-        --ink-secondary: #52525b;
-        --ink-muted: #71717a;
-        --border: rgba(20, 20, 22, 0.09);
-        --border-strong: rgba(20, 20, 22, 0.17);
-        --accent: #2d6a4f;
-        --accent-hover: #23533d;
-        --accent-tint: rgba(45, 106, 79, 0.11);
-        --accent-ink: #ffffff;
-        --ok: #2d6a4f;
-        --ok-tint: rgba(45, 106, 79, 0.11);
-        --warn: #b45309;
-        --warn-tint: rgba(180, 83, 9, 0.11);
-        --err: #b91c1c;
-        --err-tint: rgba(185, 28, 28, 0.11);
-        --info: #52525b;
-        --info-tint: rgba(82, 82, 91, 0.10);
-      }
-
-      :root[data-theme="dark"] {
-        color-scheme: dark;
-        --bg: #0f0f10;
-        --surface: #161618;
-        --surface-subtle: #121214;
-        --surface-raised: #1f1f22;
-        --ink: #ededef;
-        --ink-secondary: #a1a1aa;
-        --ink-muted: #71717a;
-        --border: rgba(255, 255, 255, 0.08);
-        --border-strong: rgba(255, 255, 255, 0.16);
-        --accent: #74c69d;
-        --accent-hover: #8fd4b2;
-        --accent-tint: rgba(116, 198, 157, 0.14);
-        --accent-ink: #0c1f17;
-        --ok: #74c69d;
-        --ok-tint: rgba(116, 198, 157, 0.14);
-        --warn: #f59e0b;
-        --warn-tint: rgba(245, 158, 11, 0.14);
-        --err: #f87171;
-        --err-tint: rgba(248, 113, 113, 0.14);
-        --info: #a1a1aa;
-        --info-tint: rgba(161, 161, 170, 0.12);
       }
     }
 
@@ -444,7 +406,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         outline-offset: 2px;
       }
 
-      main:focus {
+      h1:focus {
         outline: none;
       }
 
@@ -460,7 +422,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           appearance: none;
           width: 16px;
           height: 16px;
-          border: 1.5px solid var(--border-strong);
+          border: 1.5px solid var(--control-border);
           border-radius: 4px;
           background-color: var(--surface);
         }
@@ -474,13 +436,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
     @layer layout {
       .app-shell {
         display: grid;
-        grid-template-columns: 236px minmax(0, 1fr);
+        grid-template-columns: 248px minmax(0, 1fr);
         min-height: 100vh;
       }
 
       .sidebar {
         background-color: var(--surface-subtle);
-        border-right: 1px solid var(--border);
+        border-inline-end: 1px solid var(--border);
         display: flex;
         flex-direction: column;
         justify-content: space-between;
@@ -493,7 +455,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .workspace {
         min-width: 0;
         padding: 24px 32px 48px;
-        max-width: 1120px;
+        max-width: 1280px;
       }
 
       .topbar {
@@ -507,17 +469,17 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       .topbar-title {
-        font-size: 20px;
-        font-weight: 600;
+        font-size: 22px;
+        font-weight: 500;
         letter-spacing: -0.015em;
-        line-height: 1.25;
+        line-height: 1.2;
       }
 
       .topbar-subtitle {
         color: var(--ink-secondary);
         font-size: 13.5px;
         margin-top: 4px;
-        max-width: 65ch;
+        max-width: 68ch;
       }
 
       .topbar-actions {
@@ -545,9 +507,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         gap: 16px;
       }
 
-      .grid-4 {
+      .grid-3 {
         display: grid;
-        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 12px;
       }
 
@@ -558,13 +520,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         .sidebar {
           position: static;
           height: auto;
-          border-right: none;
+          border-inline-end: none;
           border-bottom: 1px solid var(--border);
         }
-        .grid-4 {
-          grid-template-columns: repeat(2, minmax(0, 1fr));
+        .workspace {
+          padding: 20px 16px 40px;
         }
-        .grid-2 {
+        .grid-2, .grid-3 {
           grid-template-columns: 1fr;
         }
       }
@@ -575,14 +537,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .brand {
         display: flex;
         align-items: center;
-        gap: 10px;
-        padding: 6px 8px 16px;
+        gap: 12px;
+        padding: 4px 8px 16px;
       }
 
       .brand-mark {
         width: 28px;
         height: 28px;
-        border-radius: 7px;
+        border-radius: var(--radius-sm);
         background-color: var(--accent-tint);
         color: var(--accent);
         display: inline-flex;
@@ -595,37 +557,39 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .brand-name {
         font-weight: 600;
         font-size: 14px;
-        letter-spacing: -0.01em;
+        line-height: 1.2;
       }
 
       .brand-meta {
-        font-size: 11.5px;
+        font-size: 12px;
         color: var(--ink-muted);
+        font-variant-numeric: tabular-nums;
       }
 
-      /* Primary Navigation (buttons with aria-current="page", NOT WAI-ARIA tabs) */
+      /* Primary Navigation */
       .nav-list {
         display: flex;
         flex-direction: column;
-        gap: 3px;
+        gap: 4px;
       }
 
       .nav-btn {
         width: 100%;
+        min-block-size: 36px;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
-        padding: 8px 10px;
-        border-radius: var(--radius-sm);
+        gap: 8px;
+        padding: 0 12px;
+        border-radius: var(--radius-md);
         border: 1px solid transparent;
         background: transparent;
         color: var(--ink-secondary);
         cursor: pointer;
-        text-align: left;
+        text-align: start;
         font-size: 13.5px;
         font-weight: 500;
-        transition: background-color 120ms ease, color 120ms ease;
+        transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
       }
 
       .nav-btn:not([aria-current="page"]):hover:not(:disabled) {
@@ -637,12 +601,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         background-color: var(--accent-tint);
         color: var(--accent);
         font-weight: 600;
+        box-shadow: inset 3px 0 0 var(--accent);
       }
 
       .nav-btn-label {
         display: inline-flex;
         align-items: center;
-        gap: 9px;
+        gap: 8px;
       }
 
       .kbd {
@@ -653,14 +618,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         background-color: var(--surface);
         border: 1px solid var(--border);
         border-radius: 4px;
-        padding: 1px 5px;
-        line-height: 1.3;
+        padding: 2px 6px;
+        line-height: 1.2;
       }
 
       .sidebar-footer {
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 12px;
         padding-top: 12px;
         border-top: 1px solid var(--border);
       }
@@ -669,7 +634,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         display: flex;
         align-items: center;
         gap: 8px;
-        padding: 6px 8px;
+        padding: 4px 8px;
         font-size: 12px;
         color: var(--ink-secondary);
       }
@@ -689,18 +654,19 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       .select-compact {
         background-color: var(--surface);
-        border: 1px solid var(--border-strong);
+        border: 1px solid var(--control-border);
         border-radius: var(--radius-sm);
-        padding: 3px 8px;
+        padding: 4px 8px;
+        min-block-size: 28px;
         font-size: 12px;
         color: var(--ink);
       }
 
-      /* Signal Dots & Status Pills */
+      /* Signal Dots & Technical Tags (nested 6px radius, not bubble pills) */
       .dot {
         width: 8px;
         height: 8px;
-        border-radius: 999px;
+        border-radius: 50%;
         display: inline-block;
         flex-shrink: 0;
         background-color: var(--info);
@@ -710,28 +676,33 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .dot-error { background-color: var(--err); }
       .dot-info { background-color: var(--info); }
 
-      .pill {
+      .tag {
         display: inline-flex;
         align-items: center;
         gap: 6px;
         padding: 2px 8px;
-        border-radius: 999px;
+        border-radius: var(--radius-sm);
         font-size: 12px;
         font-weight: 500;
         line-height: 1.4;
         font-variant-numeric: tabular-nums;
       }
-      .pill-ok { background-color: var(--ok-tint); color: var(--ok); }
-      .pill-warning { background-color: var(--warn-tint); color: var(--warn); }
-      .pill-error { background-color: var(--err-tint); color: var(--err); }
-      .pill-info { background-color: var(--info-tint); color: var(--ink-secondary); }
+      .tag-ok { background-color: var(--ok-tint); color: var(--ok); }
+      .tag-warning { background-color: var(--warn-tint); color: var(--warn); }
+      .tag-error { background-color: var(--err-tint); color: var(--err); }
+      .tag-info { background-color: var(--info-tint); color: var(--ink-secondary); }
 
-      /* Cards */
+      .state-muted {
+        font-size: 12px;
+        color: var(--ink-muted);
+      }
+
+      /* Cards (12px outer radius -> 8px inner radius with 4px+ padding delta) */
       .card {
         background-color: var(--surface);
         border: 1px solid var(--border);
         border-radius: var(--radius-lg);
-        padding: 18px 20px;
+        padding: 20px 24px;
         box-shadow: var(--shadow-sm);
       }
 
@@ -739,21 +710,73 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         display: flex;
         align-items: flex-start;
         justify-content: space-between;
-        gap: 12px;
-        margin-bottom: 14px;
+        gap: 16px;
+        margin-bottom: 16px;
+      }
+
+      .card-header > .btn-row,
+      .card-header > search.btn-row {
+        flex-shrink: 0;
+        flex-wrap: nowrap;
+      }
+
+      @media (max-width: 1040px) {
+        .card-header {
+          flex-direction: column;
+        }
+        .card-header > .btn-row,
+        .card-header > search.btn-row {
+          flex-wrap: wrap;
+        }
       }
 
       .card-title {
         font-size: 15px;
-        font-weight: 600;
-        letter-spacing: -0.01em;
+        font-weight: 500;
+        line-height: 1.3;
       }
 
       .card-desc {
         font-size: 13px;
         color: var(--ink-secondary);
-        margin-top: 2px;
+        margin-top: 4px;
         max-width: 68ch;
+      }
+
+      /* Executive Synthesis Banner */
+      .synthesis-card {
+        background-color: var(--surface);
+        border: 1px solid var(--border-strong);
+        border-inline-start: 3px solid var(--ok);
+        border-radius: var(--radius-lg);
+        padding: 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .synthesis-card[data-status="WARNING"] { border-inline-start-color: var(--warn); }
+      .synthesis-card[data-status="ERROR"] { border-inline-start-color: var(--err); }
+
+      .synthesis-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .synthesis-eyebrow {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--ink-muted);
+        margin-bottom: 4px;
+      }
+
+      .synthesis-counts {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink-muted);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
       }
 
       /* Snapshot Banner */
@@ -779,44 +802,49 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         font-size: 12px;
       }
 
-      /* Toast / Feedback Banner */
+      /* Feedback Notice */
       .notice-bar {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        padding: 10px 14px;
+        padding: 12px 16px;
         border-radius: var(--radius-md);
         border: 1px solid var(--border-strong);
+        border-inline-start: 3px solid var(--ok);
         background-color: var(--surface);
         margin-bottom: 16px;
         font-size: 13px;
       }
-      .notice-bar[data-tone="ok"] { border-left: 3px solid var(--ok); }
-      .notice-bar[data-tone="warning"] { border-left: 3px solid var(--warn); }
-      .notice-bar[data-tone="error"] { border-left: 3px solid var(--err); }
+      .notice-bar[data-tone="warning"] { border-inline-start-color: var(--warn); }
+      .notice-bar[data-tone="error"] { border-inline-start-color: var(--err); }
 
       /* Buttons */
       .btn {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 7px;
-        padding: 7px 13px;
-        border-radius: var(--radius-sm);
+        gap: 8px;
+        min-block-size: 36px;
+        padding: 0 12px;
+        border-radius: var(--radius-md);
         font-size: 13px;
         font-weight: 500;
-        line-height: 1.3;
+        line-height: 1.2;
         cursor: pointer;
         border: 1px solid var(--border-strong);
         background-color: var(--surface);
         color: var(--ink);
-        transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+        transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 120ms var(--ease-out);
         white-space: nowrap;
       }
 
       .btn:hover:not(:disabled) {
         background-color: var(--surface-raised);
+      }
+
+      .btn:active:not(:disabled) {
+        transform: scale(0.98);
       }
 
       .btn:disabled {
@@ -854,8 +882,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       .btn-sm {
-        padding: 5px 10px;
+        min-block-size: 32px;
+        padding: 0 10px;
         font-size: 12.5px;
+        border-radius: var(--radius-sm);
+      }
+
+      .btn-sm[aria-pressed="true"] {
+        background-color: var(--accent-tint);
+        border-color: var(--accent);
+        color: var(--accent);
       }
 
       .btn-row {
@@ -869,37 +905,36 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .path-strip {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 10px;
+        gap: 12px;
       }
 
       .hop-card {
         background-color: var(--surface-subtle);
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
-        padding: 12px 14px;
+        padding: 12px 16px;
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        position: relative;
+        gap: 4px;
       }
 
       .hop-top {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 6px;
+        gap: 8px;
         font-size: 12px;
         color: var(--ink-secondary);
-        font-weight: 500;
       }
 
       .hop-metric {
         font-family: var(--font-mono);
-        font-size: 19px;
-        font-weight: 600;
+        font-size: 20px;
+        font-weight: 500;
         letter-spacing: -0.02em;
         font-variant-numeric: tabular-nums;
         color: var(--ink);
+        line-height: 1.25;
       }
 
       .hop-sub {
@@ -922,7 +957,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         background-color: var(--surface-subtle);
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
-        padding: 12px 14px;
+        padding: 12px 16px;
       }
 
       .waveform-legend {
@@ -931,13 +966,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        margin-bottom: 8px;
+        margin-bottom: 12px;
         font-size: 12px;
         color: var(--ink-secondary);
       }
 
       .legend-items {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 16px;
       }
@@ -945,13 +981,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .legend-swatch {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         font-variant-numeric: tabular-nums;
       }
 
       .swatch-line {
-        width: 14px;
-        height: 2.5px;
+        width: 12px;
+        height: 3px;
         border-radius: 2px;
         display: inline-block;
       }
@@ -960,8 +996,15 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       .waveform-svg {
         width: 100%;
-        height: 128px;
+        height: 156px;
         display: block;
+      }
+
+      .wave-axis-text {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        fill: var(--ink-muted);
+        font-variant-numeric: tabular-nums;
       }
 
       /* Tables */
@@ -977,41 +1020,47 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       .data-table th {
-        text-align: left;
-        font-weight: 600;
+        text-align: start;
+        font-weight: 500;
         font-size: 12px;
         color: var(--ink-secondary);
         background-color: var(--surface-subtle);
-        padding: 9px 12px;
+        padding: 8px 12px;
         border-bottom: 1px solid var(--border);
       }
 
       .data-table th.num-col,
       .data-table td.num-col {
-        text-align: right;
+        text-align: end;
         font-variant-numeric: tabular-nums;
       }
 
       .data-table td {
-        padding: 9px 12px;
-        border-bottom: 1px solid var(--border);
+        padding: 8px 12px;
         vertical-align: middle;
       }
 
-      .data-table tbody tr:last-child td {
-        border-bottom: none;
+      .data-table tbody tr:not(:last-child) td {
+        border-bottom: 1px solid var(--border);
       }
 
       /* Progress Bar */
       .progress-strip {
         display: flex;
         align-items: center;
+        justify-content: space-between;
         gap: 12px;
-        padding: 10px 14px;
+        padding: 12px 16px;
         background-color: var(--surface-subtle);
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
         font-size: 13px;
+      }
+
+      .progress-left {
+        display: flex;
+        align-items: center;
+        gap: 12px;
       }
 
       .progress-strip progress {
@@ -1024,10 +1073,17 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         background-color: var(--surface);
         border: 1px solid var(--border);
         border-radius: var(--radius-lg);
-        padding: 18px 20px;
+        padding: 20px 24px;
         display: flex;
         flex-direction: column;
-        gap: 14px;
+        gap: 16px;
+      }
+
+      .diag-card-pending {
+        background-color: var(--surface-subtle);
+        border: 1px dashed var(--border-strong);
+        color: var(--ink-muted);
+        padding: 16px 24px;
       }
 
       .diag-head {
@@ -1040,20 +1096,20 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .diag-title-row {
         display: flex;
         align-items: center;
-        gap: 9px;
+        gap: 8px;
       }
 
       .diag-summary {
         color: var(--ink-secondary);
         font-size: 13.5px;
-        margin-top: 3px;
+        margin-top: 4px;
       }
 
       .findings-grid {
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
         gap: 8px 16px;
-        padding: 12px 14px;
+        padding: 12px 16px;
         background-color: var(--surface-subtle);
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
@@ -1062,11 +1118,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .finding-item {
         display: flex;
         flex-direction: column;
-        gap: 1px;
+        gap: 2px;
+        min-width: 0;
+      }
+
+      .finding-item[data-wide="true"] {
+        grid-column: 1 / -1;
       }
 
       .finding-key {
-        font-size: 11.5px;
+        font-size: 12px;
         color: var(--ink-muted);
       }
 
@@ -1075,7 +1136,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         font-weight: 500;
         font-variant-numeric: tabular-nums;
         color: var(--ink);
-        word-break: break-word;
+        overflow-wrap: break-word;
       }
 
       .issue-list {
@@ -1088,8 +1149,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .issue-item {
         display: flex;
         align-items: flex-start;
-        gap: 10px;
-        padding: 10px 12px;
+        gap: 12px;
+        padding: 12px 16px;
         border-radius: var(--radius-md);
         font-size: 13px;
         background-color: var(--surface-subtle);
@@ -1098,16 +1159,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       .issue-item[data-sev="ERROR"] {
         background-color: var(--err-tint);
-        border-color: var(--border);
       }
 
       .issue-item[data-sev="WARNING"] {
         background-color: var(--warn-tint);
-        border-color: var(--border);
       }
 
       .rec-list {
-        padding-left: 18px;
+        padding-inline-start: 20px;
         color: var(--ink-secondary);
         font-size: 13px;
         display: flex;
@@ -1115,10 +1174,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         gap: 4px;
       }
 
-      /* Accordion (<details> + <summary>) per modern-web-guidance */
+      /* Accordion (<details> + <summary>) */
       .raw-disclosure {
         border-top: 1px solid var(--border);
-        padding-top: 10px;
+        padding-top: 12px;
       }
 
       .raw-summary {
@@ -1126,11 +1185,11 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         cursor: pointer;
         display: inline-flex;
         align-items: center;
-        gap: 7px;
+        gap: 8px;
         font-size: 12.5px;
         font-weight: 500;
         color: var(--ink-secondary);
-        padding: 4px 6px;
+        padding: 4px 8px;
         border-radius: var(--radius-sm);
         user-select: none;
       }
@@ -1146,29 +1205,44 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       .raw-summary::before {
         content: "";
-        width: 12px;
-        height: 12px;
-        display: inline-block;
+        inline-size: 12px;
+        block-size: 12px;
+        flex-shrink: 0;
         background-color: currentColor;
-        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E") no-repeat center / contain;
-        mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E") no-repeat center / contain;
-        transition: transform 140ms ease;
+        -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+        mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+        rotate: -90deg;
       }
 
       .raw-disclosure[open] > .raw-summary::before {
-        transform: rotate(90deg);
+        rotate: 0deg;
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .raw-summary::before {
+          transition: rotate 160ms var(--ease-out);
+        }
+        .raw-disclosure::details-content {
+          interpolate-size: allow-keywords;
+          overflow: clip;
+          contain: layout;
+          transition: block-size 220ms var(--ease-out), content-visibility 220ms var(--ease-out), display 220ms var(--ease-out);
+          transition-behavior: allow-discrete;
+        }
+        .raw-disclosure:not([open])::details-content {
+          block-size: 0;
+        }
       }
 
       .raw-panel {
         margin-top: 8px;
-        position: relative;
       }
 
       .cli-pre {
         background-color: var(--surface-subtle);
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
-        padding: 12px 14px;
+        padding: 12px 16px;
         font-size: 12px;
         line-height: 1.5;
         overflow-x: auto;
@@ -1176,7 +1250,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         color: var(--ink-secondary);
       }
 
-      /* Form Fields */
+      /* Form Fields & Post-Interaction Validation (:user-invalid) */
       .field-group {
         display: flex;
         flex-direction: column;
@@ -1197,23 +1271,40 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .text-input,
       .select-input {
         background-color: var(--surface);
-        border: 1px solid var(--border-strong);
-        border-radius: var(--radius-sm);
-        padding: 6px 10px;
-        font-size: 13px;
+        border: 1px solid var(--control-border);
+        border-radius: var(--radius-md);
+        padding: 6px 12px;
+        font-size: 14px;
         color: var(--ink);
-        min-height: 34px;
+        min-block-size: 36px;
       }
 
       .text-input.num-input {
         font-family: var(--font-mono);
         font-variant-numeric: tabular-nums;
-        width: 150px;
+        width: 156px;
       }
 
       .text-input[data-dirty="true"] {
         border-color: var(--accent);
         background-color: var(--accent-tint);
+      }
+
+      .error-msg {
+        display: none;
+        color: var(--err);
+        font-size: 12px;
+        margin-top: 4px;
+      }
+
+      :is(input:user-invalid, input.user-invalid-fallback) {
+        border-color: var(--err);
+        background-color: var(--err-tint);
+      }
+
+      .sysctl-input-col:has(:is(input:user-invalid, input.user-invalid-fallback)) .error-msg,
+      .mtu-input-wrap:has(:is(input:user-invalid, input.user-invalid-fallback)) .error-msg {
+        display: block;
       }
 
       .check-field {
@@ -1224,6 +1315,20 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         font-size: 13px;
         color: var(--ink-secondary);
         user-select: none;
+        min-block-size: 32px;
+      }
+
+      /* BDP Advisor */
+      .bdp-result {
+        background-color: var(--surface-subtle);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 12px 16px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
       }
 
       /* Preset Cards */
@@ -1236,7 +1341,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .preset-card {
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
-        padding: 14px 16px;
+        padding: 16px;
         background-color: var(--surface-subtle);
         display: flex;
         flex-direction: column;
@@ -1268,14 +1373,19 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
         gap: 16px;
-        align-items: center;
+        align-items: start;
         padding: 12px 16px;
-        border-bottom: 1px solid var(--border);
         background-color: var(--surface);
       }
 
-      .sysctl-row:last-child {
-        border-bottom: none;
+      .sysctl-row:not(:last-child) {
+        border-bottom: 1px solid var(--border);
+      }
+
+      .sysctl-input-col {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
       }
 
       .sysctl-key {
@@ -1288,32 +1398,32 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       .delta-chart {
         display: flex;
         flex-direction: column;
-        gap: 14px;
+        gap: 12px;
       }
 
       .delta-row {
         display: grid;
-        grid-template-columns: 160px minmax(0, 1fr) 170px;
-        gap: 14px;
+        grid-template-columns: 160px minmax(0, 1fr) 176px;
+        gap: 16px;
         align-items: center;
         font-size: 13px;
       }
 
       .delta-bars-svg {
         width: 100%;
-        height: 26px;
+        height: 28px;
         display: block;
       }
 
-      /* Modal Dialog per modern-web-guidance */
+      /* Modal Dialog */
       dialog {
         margin: auto;
         border: 1px solid var(--border-strong);
         border-radius: var(--radius-lg);
         background-color: var(--surface);
         color: var(--ink);
-        padding: 22px 24px;
-        max-width: 460px;
+        padding: 24px;
+        max-width: 480px;
         width: calc(100% - 32px);
         box-shadow: var(--shadow-lg);
       }
@@ -1329,49 +1439,61 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       .dialog-title {
-        font-size: 17px;
-        font-weight: 600;
-        letter-spacing: -0.01em;
+        font-size: 18px;
+        font-weight: 500;
         margin-bottom: 8px;
       }
 
       .dialog-body {
         font-size: 13.5px;
         color: var(--ink-secondary);
-        margin-bottom: 18px;
+        margin-bottom: 16px;
       }
 
       .dialog-actions {
         display: flex;
         justify-content: flex-end;
         gap: 8px;
+        margin-top: 20px;
       }
 
       .empty-state {
-        padding: 28px 20px;
+        padding: 32px 20px;
         text-align: center;
         color: var(--ink-muted);
         border: 1px dashed var(--border-strong);
         border-radius: var(--radius-md);
         font-size: 13.5px;
       }
+
+      @media (forced-colors: active) {
+        .nav-btn[aria-current="page"] {
+          outline: 2px solid Highlight;
+        }
+        .dot {
+          forced-color-adjust: none;
+        }
+      }
     }
 
     @layer utilities {
       .visually-hidden:where(:not(:focus-within, :active)) {
-        clip-path: inset(50%);
-        height: 1px;
-        overflow: hidden;
-        position: absolute;
-        white-space: nowrap;
-        width: 1px;
+        position: absolute !important;
+        clip-path: inset(50%) !important;
+        overflow: hidden !important;
+        width: 1px !important;
+        height: 1px !important;
+        margin: -1px !important;
+        padding: 0 !important;
+        border: 0 !important;
+        white-space: nowrap !important;
       }
 
       .skip-link:focus,
       .skip-link:active {
         position: fixed;
-        top: 10px;
-        left: 10px;
+        top: 12px;
+        left: 12px;
         z-index: 1000;
         padding: 8px 12px;
         background-color: var(--accent);
@@ -1388,7 +1510,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <a class="skip-link visually-hidden" href="#main-content">Skip to main content</a>
+  <a class="skip-link visually-hidden" href="#view-title">Skip to main content</a>
   <div id="live-announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
 
   <div class="app-shell">
@@ -1396,7 +1518,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       <div>
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="M2 12h4l3-7 4 14 3-7h6"/>
             </svg>
           </span>
@@ -1407,11 +1529,11 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <nav aria-label="Primary">
-          <ul class="nav-list" role="list">
+          <ul class="nav-list">
             <li>
               <button type="button" class="nav-btn" data-view="overview" aria-current="page">
                 <span class="nav-btn-label">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                     <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>
                   </svg>
                   <span>Overview</span>
@@ -1422,7 +1544,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <li>
               <button type="button" class="nav-btn" data-view="diagnostics">
                 <span class="nav-btn-label">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                     <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/>
                   </svg>
                   <span>Diagnostics</span>
@@ -1433,7 +1555,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <li>
               <button type="button" class="nav-btn" data-view="fixes">
                 <span class="nav-btn-label">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                     <path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-6.3 6.3 2.8 2.8 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.8-2.8z"/>
                   </svg>
                   <span>Quick Fixes</span>
@@ -1444,7 +1566,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <li>
               <button type="button" class="nav-btn" data-view="tuning">
                 <span class="nav-btn-label">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                     <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
                   </svg>
                   <span>Kernel Tuning</span>
@@ -1455,7 +1577,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <li>
               <button type="button" class="nav-btn" data-view="benchmark">
                 <span class="nav-btn-label">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                     <path d="M3 3v18h18"/><path d="M7 16l4-5 4 3 5-7"/>
                   </svg>
                   <span>Benchmark</span>
@@ -1475,7 +1597,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         <div class="theme-row">
           <label for="theme-select">Appearance</label>
           <select id="theme-select" class="select-compact">
-            <option value="system">System</option>
+            <option value="system" id="theme-system-opt">System</option>
             <option value="light">Light</option>
             <option value="dark">Dark</option>
           </select>
@@ -1483,12 +1605,12 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </aside>
 
-    <main id="main-content" class="workspace" tabindex="-1">
+    <main id="main-content" class="workspace">
       <header class="topbar">
         <div>
-          <h1 id="view-title" class="topbar-title">Overview</h1>
+          <h1 id="view-title" class="topbar-title" tabindex="-1">Overview</h1>
           <p id="view-subtitle" class="topbar-subtitle">
-            Inspect active link hops, live round-trip latency, and macOS TCP/UDP socket buffer ceilings.
+            Active link hops, live round-trip latency, and macOS TCP/UDP socket buffer ceilings
           </p>
         </div>
         <div class="topbar-actions">
@@ -1506,7 +1628,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       <div id="snapshot-banner" class="snapshot-banner" hidden>
         <div>
           <div class="snapshot-text">
-            <strong>Previous settings backed up</strong>
+            <strong id="snapshot-headline">Previous settings backed up</strong>
           </div>
           <div id="snapshot-meta" class="snapshot-meta"></div>
         </div>
@@ -1525,10 +1647,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">Network path telemetry</h2>
               <p class="card-desc">
-                Separates local Wi-Fi or Ethernet hops from upstream ISP routing and DNS lookup time before touching kernel parameters.
+                Separates local Wi-Fi or Ethernet hops from upstream ISP routing and DNS lookup latency
               </p>
             </div>
-            <span id="path-updated-pill" class="pill pill-info">Probing...</span>
+            <span id="path-updated-tag" class="tag tag-info">Probing</span>
           </div>
 
           <div class="path-strip">
@@ -1575,11 +1697,11 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">Live latency &amp; jitter monitor</h2>
               <p class="card-desc">
-                Samples ICMP round-trip time every 2 seconds to reveal local Wi-Fi spikes vs. upstream ISP congestion in real time.
+                Samples ICMP round-trip time every 2 seconds to distinguish local wireless spikes from upstream ISP congestion
               </p>
             </div>
-            <label class="check-field">
-              <input type="checkbox" id="live-monitor-toggle">
+            <label class="check-field" for="live-monitor-toggle">
+              <input type="checkbox" id="live-monitor-toggle" name="live_monitor">
               <span>Live 2s monitor</span>
             </label>
           </div>
@@ -1595,15 +1717,22 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
                   <span class="swatch-line swatch-gw" aria-hidden="true"></span>
                   <span id="legend-gw-text">Gateway RTT: —</span>
                 </span>
+                <span id="legend-jitter-text" class="mono">Jitter: —</span>
+                <span id="legend-loss-text" class="mono">Loss: 0%</span>
               </div>
               <span id="legend-scale-text" class="mono">60-sample window</span>
             </div>
-            <svg id="waveform-svg" class="waveform-svg" viewBox="0 0 720 128" preserveAspectRatio="none" aria-hidden="true" focusable="false">
-              <line x1="0" y1="32" x2="720" y2="32" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3"/>
-              <line x1="0" y1="64" x2="720" y2="64" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3"/>
-              <line x1="0" y1="96" x2="720" y2="96" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3"/>
-              <polyline id="wave-gw-line" fill="none" stroke="var(--ink-muted)" stroke-width="1.6" points=""/>
-              <polyline id="wave-inet-line" fill="none" stroke="var(--accent)" stroke-width="2.2" points=""/>
+            <svg id="waveform-svg" class="waveform-svg" viewBox="0 0 760 156" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+              <line x1="0" y1="24" x2="712" y2="24" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3"/>
+              <line x1="0" y1="84" x2="712" y2="84" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="3 3"/>
+              <line x1="0" y1="144" x2="712" y2="144" stroke="currentColor" stroke-opacity="0.12"/>
+              <text id="wave-y-top" class="wave-axis-text" x="756" y="28" text-anchor="end">30 ms</text>
+              <text id="wave-y-mid" class="wave-axis-text" x="756" y="88" text-anchor="end">15 ms</text>
+              <text class="wave-axis-text" x="756" y="146" text-anchor="end">0 ms</text>
+              <polygon id="wave-inet-area" fill="var(--accent)" fill-opacity="0.10" points=""/>
+              <polyline id="wave-gw-line" fill="none" stroke="var(--ink-muted)" stroke-width="1.5" points=""/>
+              <polyline id="wave-inet-line" fill="none" stroke="var(--accent)" stroke-width="2" points=""/>
+              <circle id="wave-inet-dot" cx="-10" cy="-10" r="3.5" fill="var(--accent)"/>
             </svg>
           </div>
         </div>
@@ -1613,14 +1742,18 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">Kernel TCP/UDP stack parameters</h2>
               <p class="card-desc">
-                macOS auto-tunes socket windows for most connections. Values differing from stock macOS defaults are highlighted below.
+                macOS auto-tunes socket windows for most connections; parameters differing from stock macOS defaults are marked below
               </p>
             </div>
-            <button type="button" id="refresh-sysctls-btn" class="btn btn-sm">Refresh values</button>
+            <div class="btn-row">
+              <button type="button" id="jump-tuning-btn" class="btn btn-sm">Tune parameters</button>
+              <button type="button" id="refresh-sysctls-btn" class="btn btn-sm">Refresh</button>
+            </div>
           </div>
 
           <div class="table-wrap">
             <table class="data-table">
+              <caption class="visually-hidden">Live macOS kernel TCP and UDP sysctl values compared against defaults</caption>
               <thead>
                 <tr>
                   <th scope="col">Parameter</th>
@@ -1638,26 +1771,28 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       <!-- VIEW 2: DIAGNOSTICS -->
       <section id="view-diagnostics" class="stack-md" hidden>
-        <div class="card">
+        <div class="card stack-md">
           <div class="card-header">
             <div>
               <h2 class="card-title">Diagnostic checks</h2>
               <p class="card-desc">
-                Fast local, routing, DNS, and MTU checks run concurrently first; saturation testing (networkQuality) runs afterward so latency readings stay clean.
+                Fast local, routing, DNS, and MTU checks run concurrently first; saturation testing runs afterward so latency stays accurate
               </p>
             </div>
-            <div class="btn-row">
-              <button type="button" id="expand-all-raw-btn" class="btn btn-sm" aria-expanded="false">Expand all raw output</button>
+            <search aria-label="Filter and export diagnostics" class="btn-row">
+              <button type="button" id="filter-issues-btn" class="btn btn-sm" aria-pressed="false">Issues only</button>
+              <button type="button" id="expand-all-raw-btn" class="btn btn-sm" aria-expanded="false">Expand raw</button>
+              <button type="button" id="export-report-btn" class="btn btn-sm" disabled>Export report</button>
               <button type="button" id="clear-diag-btn" class="btn btn-quiet btn-sm">Clear</button>
-            </div>
+            </search>
           </div>
 
           <div class="btn-row" id="diag-check-buttons">
             <button type="button" class="btn btn-sm" data-check="wifi">Wi-Fi link</button>
             <button type="button" class="btn btn-sm" data-check="ifconfig">Interfaces &amp; MTU</button>
             <button type="button" class="btn btn-sm" data-check="services">Service priority</button>
-            <button type="button" class="btn btn-sm" data-check="dns">DNS latency</button>
             <button type="button" class="btn btn-sm" data-check="ping">Gateway &amp; ping</button>
+            <button type="button" class="btn btn-sm" data-check="dns">DNS latency</button>
             <button type="button" class="btn btn-sm" data-check="pmtud">Path MTU</button>
             <button type="button" class="btn btn-sm" data-check="tcp_stats">TCP &amp; sockets</button>
             <button type="button" class="btn btn-sm" data-check="networkquality">Network quality</button>
@@ -1665,13 +1800,31 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         </div>
 
         <div id="diag-progress" class="progress-strip" hidden>
-          <progress id="diag-progress-bar" max="8" value="0"></progress>
-          <span id="diag-progress-label" class="num">Running checks...</span>
+          <div class="progress-left">
+            <progress id="diag-progress-bar" max="8" value="0"></progress>
+            <span id="diag-progress-label" class="num">Running checks</span>
+          </div>
+          <button type="button" id="cancel-diag-btn" class="btn btn-sm">Stop</button>
         </div>
+
+        <section id="diag-synthesis-card" class="synthesis-card" aria-label="Path diagnosis" hidden>
+          <div class="synthesis-top">
+            <div>
+              <div class="synthesis-eyebrow">Path diagnosis</div>
+              <div class="diag-title-row">
+                <span id="syn-dot" class="dot dot-ok" aria-hidden="true"></span>
+                <h2 id="syn-headline" class="card-title"></h2>
+              </div>
+              <p id="syn-detail" class="card-desc"></p>
+            </div>
+            <span id="syn-counts" class="synthesis-counts"></span>
+          </div>
+          <div id="syn-actions" class="btn-row" hidden></div>
+        </section>
 
         <div id="diag-results" class="stack-md">
           <div class="empty-state">
-            Select an individual check above or press <strong>Run all checks</strong> (<span class="mono">⌘R</span>) to inspect your network path.
+            Select an individual check above or press <strong>Run all checks</strong> (<span class="mono">⌘R</span>) to inspect your network path
           </div>
         </div>
       </section>
@@ -1683,7 +1836,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">Target network service</h2>
               <p class="card-desc">
-                Choose which active macOS network service receives DNS, MTU, or DHCP updates. Changes prompt via macOS Authentication and save a rollback snapshot automatically.
+                Connected services are prioritized automatically; privileged updates record a rollback snapshot before applying
               </p>
             </div>
             <button type="button" id="refresh-services-btn" class="btn btn-sm">Refresh services</button>
@@ -1692,10 +1845,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           <div class="grid-2">
             <div class="field-group">
               <label class="field-label" for="service-select">Active macOS service</label>
-              <span id="service-select-hint" class="field-hint">Applies to DNS server and interface MTU controls below.</span>
-              <select id="service-select" class="select-input" aria-describedby="service-select-hint"></select>
+              <span id="service-select-hint" class="field-hint">Applies to DNS resolver, MTU, and DHCP controls below</span>
+              <select id="service-select" name="service" class="select-input" aria-describedby="service-select-hint"></select>
             </div>
-            <div class="findings-grid" id="selected-service-summary"></div>
+            <dl class="findings-grid" id="selected-service-summary"></dl>
           </div>
         </div>
 
@@ -1704,7 +1857,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">DNS resolvers &amp; cache</h2>
               <p class="card-desc">
-                Replace slow router DNS forwarders with low-latency public anycast resolvers and flush <code>mDNSResponder</code>.
+                Replace slow router DNS forwarders with public anycast resolvers and flush <code>mDNSResponder</code>
               </p>
             </div>
             <div class="btn-row">
@@ -1722,7 +1875,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">Service routing priority</h2>
               <p class="card-desc">
-                macOS routes default traffic over the highest-ordered active service. Ensure wired Ethernet sits ahead of Wi-Fi when docked.
+                macOS routes default traffic over the highest-ordered active service; keep wired Ethernet ahead of Wi-Fi when docked
               </p>
             </div>
             <div id="service-order-preview" class="field-hint mono"></div>
@@ -1736,7 +1889,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           <div>
             <h2 class="card-title">Interface MTU &amp; DHCP lease</h2>
             <p class="card-desc">
-              Align packet size on VPN, PPPoE, or cellular links where standard 1500-byte frames fragment, or request a fresh router DHCP lease.
+              Align packet size on VPN, PPPoE, or cellular links where standard 1500-byte frames fragment, or renew a stalled DHCP lease
             </p>
           </div>
 
@@ -1747,20 +1900,36 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           </div>
 
           <div class="grid-2">
-            <div class="field-group">
+            <form id="custom-mtu-form" class="field-group" aria-label="Custom MTU" novalidate>
               <label class="field-label" for="custom-mtu-input">Custom MTU (bytes)</label>
-              <span id="custom-mtu-hint" class="field-hint">Allowed range: 576 to 9000 bytes.</span>
-              <div class="btn-row">
-                <input type="number" id="custom-mtu-input" class="text-input num-input" min="576" max="9000" value="1500" aria-describedby="custom-mtu-hint">
-                <button type="button" id="apply-custom-mtu-btn" class="btn btn-sm">Apply custom MTU</button>
+              <span id="custom-mtu-hint" class="field-hint">Allowed range: 576 to 9,000 bytes</span>
+              <div class="mtu-input-wrap">
+                <div class="btn-row">
+                  <input
+                    type="number"
+                    id="custom-mtu-input"
+                    name="mtu"
+                    class="text-input num-input"
+                    min="576"
+                    max="9000"
+                    step="1"
+                    required
+                    value="1500"
+                    aria-invalid="false"
+                    aria-describedby="custom-mtu-hint"
+                    data-error="custom-mtu-error"
+                  >
+                  <button type="submit" id="apply-custom-mtu-btn" class="btn btn-sm">Apply custom MTU</button>
+                </div>
+                <div id="custom-mtu-error" class="error-msg">Enter a whole number between 576 and 9,000 bytes.</div>
               </div>
-            </div>
+            </form>
             <div class="field-group">
               <span class="field-label">TCP segment alignment</span>
-              <span class="field-hint">Keeps un-probed TCP SYN segments inside the interface frame ceiling.</span>
-              <label class="check-field">
-                <input type="checkbox" id="sync-mss-checkbox" checked>
-                <span>Sync net.inet.tcp.mssdflt to MTU − 40</span>
+              <span class="field-hint">Keeps un-probed TCP SYN segments inside the interface frame ceiling</span>
+              <label class="check-field" for="sync-mss-checkbox">
+                <input type="checkbox" id="sync-mss-checkbox" name="sync_mss" checked>
+                <span>Sync <code>net.inet.tcp.mssdflt</code> to MTU − 40</span>
               </label>
             </div>
           </div>
@@ -1772,15 +1941,45 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         <div class="card stack-md">
           <div class="card-header">
             <div>
+              <h2 class="card-title">Bandwidth-delay product (BDP) advisor</h2>
+              <p class="card-desc">
+                Computes exact socket buffer ceilings required to fill your link pipe based on speed and round-trip latency
+              </p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field-group">
+              <label class="field-label" for="bdp-bw-input">Link speed (Mbps)</label>
+              <span id="bdp-bw-hint" class="field-hint">Measured downlink or subscribed ISP speed</span>
+              <input type="number" id="bdp-bw-input" name="bdp_bw" class="text-input num-input" min="1" max="100000" value="1000" aria-describedby="bdp-bw-hint">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="bdp-rtt-input">Round-trip latency (ms)</label>
+              <span id="bdp-rtt-hint" class="field-hint">Typical RTT to target servers (15–80 ms)</span>
+              <input type="number" id="bdp-rtt-input" name="bdp_rtt" class="text-input num-input" min="1" max="2000" step="0.5" value="25" aria-describedby="bdp-rtt-hint">
+            </div>
+          </div>
+
+          <div class="bdp-result">
+            <div id="bdp-summary-text" class="card-desc"></div>
+            <button type="button" id="stage-bdp-btn" class="btn btn-sm">Stage in parameter editor</button>
+          </div>
+        </div>
+
+        <div class="card stack-md">
+          <div class="card-header">
+            <div>
               <h2 class="card-title">Tuning profiles</h2>
               <p class="card-desc">
-                Apply a validated bundle of <code>sysctl</code> socket buffer, window scaling, and congestion signaling parameters. Select a profile to preview its diff against live kernel values.
+                Apply a validated bundle of <code>sysctl</code> socket buffer, window scaling, and congestion signaling parameters
               </p>
             </div>
           </div>
           <div class="preset-grid" id="preset-cards-grid"></div>
           <div id="preset-diff-box" class="table-wrap" hidden>
             <table class="data-table">
+              <caption class="visually-hidden">Selected tuning profile parameter changes compared to live kernel values</caption>
               <thead>
                 <tr>
                   <th scope="col">Parameter</th>
@@ -1793,39 +1992,39 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
-        <div class="card stack-md">
+        <form id="sysctl-form" class="card stack-md" aria-labelledby="sysctl-editor-heading" novalidate>
           <div class="card-header">
             <div>
-              <h2 class="card-title">Per-parameter editor</h2>
+              <h2 id="sysctl-editor-heading" class="card-title">Per-parameter editor</h2>
               <p class="card-desc">
-                Only modified keys are written to <code>sysctl -w</code>, with <code>kern.ipc.maxsockbuf</code> ordered first so raised auto-tuning ceilings succeed cleanly.
+                Writes only modified keys to <code>sysctl -w</code> and sequences <code>kern.ipc.maxsockbuf</code> automatically in both directions
               </p>
             </div>
             <div class="btn-row">
               <button type="button" id="reset-sysctl-edits-btn" class="btn btn-sm" disabled>Reset edits</button>
-              <button type="button" id="apply-sysctl-edits-btn" class="btn btn-primary btn-sm" disabled>Apply changes</button>
+              <button type="submit" id="apply-sysctl-edits-btn" class="btn btn-primary btn-sm" disabled>Apply changes</button>
             </div>
           </div>
 
           <div id="sysctl-editor-list" class="sysctl-list"></div>
-        </div>
+        </form>
 
         <div class="card stack-md">
           <div class="card-header">
             <div>
               <h2 class="card-title">Boot persistence (LaunchDaemon)</h2>
               <p class="card-desc">
-                Kernel <code>sysctl -w</code> changes reset on macOS reboot. Install a root-owned LaunchDaemon (<code>com.cwmoriarty.tcpoptimizer</code>) to re-apply a profile automatically at startup.
+                Kernel <code>sysctl -w</code> settings reset on reboot; install a root-owned LaunchDaemon (<code>com.cwmoriarty.tcpoptimizer</code>) to re-apply at startup
               </p>
             </div>
-            <span id="persistence-pill" class="pill pill-info">Checking...</span>
+            <span id="persistence-tag" class="tag tag-info">Checking</span>
           </div>
 
           <div class="grid-2">
             <div class="field-group">
-              <label class="field-label" for="persist-preset-select">Profile to apply at boot</label>
-              <span id="persist-preset-hint" class="field-hint">Writes <code>/usr/local/sbin/tcpoptimizer-apply.sh</code> and loads <code>/Library/LaunchDaemons/com.cwmoriarty.tcpoptimizer.plist</code>.</span>
-              <select id="persist-preset-select" class="select-input" aria-describedby="persist-preset-hint"></select>
+              <label class="field-label" for="persist-preset-select">Configuration to apply at boot</label>
+              <span id="persist-preset-hint" class="field-hint">Writes <code>/usr/local/sbin/tcpoptimizer-apply.sh</code> and loads <code>/Library/LaunchDaemons/com.cwmoriarty.tcpoptimizer.plist</code></span>
+              <select id="persist-preset-select" name="persist_preset" class="select-input" aria-describedby="persist-preset-hint"></select>
             </div>
             <div class="btn-row">
               <button type="button" id="install-persist-btn" class="btn btn-sm">Install boot daemon</button>
@@ -1842,23 +2041,30 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <div>
               <h2 class="card-title">Before &amp; after verification</h2>
               <p class="card-desc">
-                Capture a baseline across DNS latency, gateway/internet ping, throughput, and loaded responsiveness, apply your changes, then run a comparison to verify real impact.
+                Capture a baseline across DNS, ping, throughput, and loaded responsiveness (persisted across reboots), apply changes, then compare
               </p>
             </div>
             <div class="btn-row">
-              <button type="button" id="capture-baseline-btn" class="btn">1. Capture baseline</button>
-              <button type="button" id="run-compare-btn" class="btn btn-primary" disabled>2. Compare against baseline</button>
+              <button type="button" id="capture-baseline-btn" class="btn btn-sm">1. Capture baseline</button>
+              <button type="button" id="run-compare-btn" class="btn btn-primary btn-sm" disabled>2. Compare to baseline</button>
+              <button type="button" id="clear-baseline-btn" class="btn btn-quiet btn-sm" hidden>Clear</button>
             </div>
           </div>
 
           <div id="benchmark-progress" class="progress-strip" hidden>
-            <progress></progress>
-            <span id="benchmark-progress-label">Measuring DNS, ping, and networkQuality (~25s)...</span>
+            <div class="progress-left">
+              <progress></progress>
+              <span id="benchmark-progress-label">Measuring DNS, ping, and networkQuality (~25s)</span>
+            </div>
+            <button type="button" id="cancel-bench-btn" class="btn btn-sm">Stop</button>
           </div>
 
-          <div id="baseline-summary-box" hidden>
-            <h3 class="card-title">Baseline snapshot</h3>
-            <div id="baseline-findings-grid" class="findings-grid"></div>
+          <div id="baseline-summary-box" class="stack-md" hidden>
+            <div class="diag-title-row">
+              <h3 class="card-title">Baseline snapshot</h3>
+              <span id="baseline-ts-tag" class="state-muted mono"></span>
+            </div>
+            <dl id="baseline-findings-grid" class="findings-grid"></dl>
           </div>
         </div>
 
@@ -1868,13 +2074,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
               <h2 class="card-title">Measured delta</h2>
               <p id="comparison-summary-text" class="card-desc"></p>
             </div>
-            <span id="comparison-verdict-pill" class="pill pill-info"></span>
+            <span id="comparison-verdict-tag" class="tag tag-info"></span>
           </div>
 
           <div id="comparison-bars" class="delta-chart"></div>
 
           <div class="table-wrap">
             <table class="data-table">
+              <caption class="visually-hidden">Before and after network benchmark metrics comparison</caption>
               <thead>
                 <tr>
                   <th scope="col">Metric</th>
@@ -1895,8 +2102,12 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
   <dialog id="restore-dialog" closedby="any" aria-labelledby="restore-dialog-title">
     <h1 id="restore-dialog-title" class="dialog-title">Restore previous network settings?</h1>
     <p id="restore-dialog-desc" class="dialog-body">
-      This reverts sysctl values, DNS servers, MTU, and service priority to the snapshot captured prior to your last change.
+      Reverts sysctl parameters, DNS resolvers, MTU, and service routing priority to the selected pre-change snapshot.
     </p>
+    <div id="restore-history-group" class="field-group">
+      <label class="field-label" for="restore-snapshot-select">Snapshot to restore</label>
+      <select id="restore-snapshot-select" name="snapshot_id" class="select-input"></select>
+    </div>
     <form method="dialog" class="dialog-actions">
       <button type="submit" value="cancel" class="btn" autofocus>Cancel</button>
       <button type="submit" value="confirm" class="btn btn-primary">Restore settings</button>
@@ -1914,31 +2125,53 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       const VIEW_META = {
         overview: {
           title: "Overview",
-          subtitle: "Inspect active link hops, live round-trip latency, and macOS TCP/UDP socket buffer ceilings."
+          subtitle: "Active link hops, live round-trip latency, and macOS TCP/UDP socket buffer ceilings"
         },
         diagnostics: {
           title: "Diagnostics",
-          subtitle: "Isolate Wi-Fi, Ethernet cable, DNS, MTU, or bufferbloat bottlenecks before tuning kernel buffers."
+          subtitle: "Isolate Wi-Fi, Ethernet cable, DNS, MTU, or bufferbloat bottlenecks before tuning kernel buffers"
         },
         fixes: {
           title: "Quick Fixes",
-          subtitle: "Apply macOS network remediations for DNS resolvers, MTU alignment, DHCP leases, and Ethernet routing priority."
+          subtitle: "macOS network remediations for DNS resolvers, MTU alignment, DHCP leases, and Ethernet routing priority"
         },
         tuning: {
           title: "Kernel Tuning",
-          subtitle: "Apply validated TCP/UDP profiles, tune individual sysctl parameters, or configure boot-time persistence."
+          subtitle: "Bandwidth-delay calculator, validated TCP/UDP profiles, per-key sysctl editor, and boot persistence"
         },
         benchmark: {
           title: "Benchmark",
-          subtitle: "Verify whether changes measurably improved throughput, idle ping, DNS speed, or loaded responsiveness."
+          subtitle: "Measure whether changes improved throughput, idle ping, DNS speed, or loaded responsiveness"
         }
       };
 
+      const CHECK_ORDER = [
+        "wifi",
+        "ifconfig",
+        "services",
+        "ping",
+        "dns",
+        "pmtud",
+        "tcp_stats",
+        "networkquality"
+      ];
+
+      const CHECK_LABELS = {
+        wifi: "Wi-Fi Link Info",
+        ifconfig: "Interfaces + MTU",
+        services: "Service Order + Proxies",
+        ping: "Gateway + Internet Ping",
+        dns: "DNS Lookup",
+        pmtud: "Path MTU Discovery",
+        tcp_stats: "TCP Stack + Interface Stats",
+        networkquality: "Network Quality Test"
+      };
+
       const PRESET_DESCRIPTIONS = {
-        "Balanced Gigabit": "Raises auto-tuning socket buffers to 8 MB with window scale 6 and ECN enabled for fiber and gigabit Wi-Fi 6/6E.",
-        "High-Throughput / Large Downloads": "Expands TCP auto-buffers to 16 MB and UDP/QUIC receive buffers to 4 MB for high bandwidth-delay transfers.",
+        "Balanced Gigabit": "Raises auto-tuning socket buffers to 8 MB with window scale 6 and ECN enabled for fiber and Wi-Fi 6/6E.",
+        "High-Throughput / Large Downloads": "Expands TCP auto-buffers to 16 MB and UDP/QUIC receive buffers to 4 MB for high bandwidth-delay paths.",
         "Low-Latency / Gaming": "Disables delayed ACKs (delayed_ack=0) and enables ECN + L4S congestion signaling for interactive traffic.",
-        "macOS Default (reset)": "Restores out-of-the-box macOS kernel buffer sizes, window scaling, and heuristic delayed ACKs."
+        "macOS Default (reset)": "Restores stock macOS kernel buffer sizes, window scaling, and heuristic delayed ACKs."
       };
 
       const DNS_PRESETS = {
@@ -1950,11 +2183,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       let activeView = "overview";
       let diagBusy = false;
+      let diagAbortController = null;
+      let collectedReports = [];
+      let currentSynthesis = null;
+      let filterIssuesOnly = false;
       let selectedPresetPreview = "Balanced Gigabit";
       let waveSamples = [];
       let liveMonitorTimer = null;
       let liveProbeInFlight = false;
       let allRawExpanded = false;
+      let latestBdpRecommended = null;
 
       // --- Helpers ---
       function el(tag, attrs = {}, children = []) {
@@ -2009,9 +2247,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       function statusLabel(status) {
         if (status === "OK") return "Healthy";
-        if (status === "WARNING") return "Attention";
+        if (status === "WARNING") return "Warning";
         if (status === "ERROR") return "Fault";
-        return "Info";
+        return "Note";
       }
 
       function statusClass(status) {
@@ -2022,9 +2260,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         return "info";
       }
 
-      async function api(path, method = "GET", body = null) {
+      async function api(path, method = "GET", body = null, signal = undefined) {
         const headers = { "X-Session-Token": TOKEN };
-        const opts = { method, headers };
+        const opts = { method, headers, signal };
         if (body !== null) {
           headers["Content-Type"] = "application/json";
           opts.body = JSON.stringify(body);
@@ -2043,6 +2281,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         activeView = view;
         document.getElementById("view-title").textContent = VIEW_META[view].title;
         document.getElementById("view-subtitle").textContent = VIEW_META[view].subtitle;
+        document.title = `${VIEW_META[view].title} — TCP Optimizer`;
 
         for (const btn of document.querySelectorAll(".nav-btn[data-view]")) {
           if (btn.dataset.view === view) {
@@ -2058,34 +2297,115 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         window.scrollTo(0, 0);
       }
 
-      // --- Theme ---
-      function initTheme() {
-        const select = document.getElementById("theme-select");
-        const saved = localStorage.getItem("tcpopt-theme") || "system";
-        select.value = saved;
-        applyTheme(saved);
-        select.addEventListener("change", () => {
-          const val = select.value;
-          localStorage.setItem("tcpopt-theme", val);
-          applyTheme(val);
-        });
+      // --- Theme (per modern-web-guidance `dark-mode-toggle`: sync <meta name="color-scheme">) ---
+      function updateSystemOptionLabel() {
+        const opt = document.getElementById("theme-system-opt");
+        if (!opt) return;
+        const sysDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+        opt.textContent = `System (${sysDark ? "dark" : "light"})`;
       }
 
-      function applyTheme(mode) {
+      function applyColorScheme(mode) {
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (!meta) return;
         if (mode === "light" || mode === "dark") {
-          document.documentElement.dataset.theme = mode;
+          meta.content = mode;
         } else {
-          delete document.documentElement.dataset.theme;
+          meta.content = "light dark";
         }
       }
 
-      // --- Snapshot Banner & Modal Dialog ---
+      function initTheme() {
+        const select = document.getElementById("theme-select");
+        updateSystemOptionLabel();
+        window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener("change", updateSystemOptionLabel);
+
+        let saved = null;
+        try { saved = localStorage.getItem("color-scheme"); } catch {}
+        select.value = (saved === "light" || saved === "dark") ? saved : "system";
+        applyColorScheme(select.value);
+
+        select.addEventListener("change", () => {
+          const val = select.value;
+          try {
+            if (val === "light" || val === "dark") {
+              localStorage.setItem("color-scheme", val);
+            } else {
+              localStorage.removeItem("color-scheme");
+            }
+          } catch {}
+          applyColorScheme(val);
+        });
+
+        window.addEventListener("storage", (e) => {
+          if (e.key !== "color-scheme") return;
+          const next = (e.newValue === "light" || e.newValue === "dark") ? e.newValue : "system";
+          select.value = next;
+          applyColorScheme(next);
+        });
+      }
+
+      // --- Accessible Post-Interaction Validation (`validate-input-after-interaction`) ---
+      const flaggedInvalid = new WeakSet();
+      const supportsUserInvalid = typeof CSS !== "undefined" && CSS.supports?.("selector(:user-invalid)");
+
+      function linkFieldError(input, shown) {
+        const errorId = input.dataset?.error;
+        if (!errorId) return;
+        const ids = (input.getAttribute("aria-describedby") || "")
+          .split(/\s+/)
+          .filter((id) => id && id !== errorId);
+        if (shown) ids.push(errorId);
+        if (ids.length) input.setAttribute("aria-describedby", ids.join(" "));
+        else input.removeAttribute("aria-describedby");
+      }
+
+      function syncFieldValidity(input, forceCheck = false) {
+        if (!input?.matches?.("input, select, textarea")) return true;
+        const isNativeUserInvalid = supportsUserInvalid ? input.matches(":user-invalid") : false;
+        const isInvalid = forceCheck ? !input.validity.valid : isNativeUserInvalid;
+
+        if (!supportsUserInvalid && forceCheck) {
+          input.classList.toggle("user-invalid-fallback", !input.validity.valid);
+        } else if (!supportsUserInvalid && input.validity.valid) {
+          input.classList.remove("user-invalid-fallback");
+        }
+
+        if (isInvalid) {
+          input.setAttribute("aria-invalid", "true");
+          linkFieldError(input, true);
+          flaggedInvalid.add(input);
+          return false;
+        }
+        if (flaggedInvalid.has(input) || input.getAttribute("aria-invalid") !== "true") {
+          input.setAttribute("aria-invalid", "false");
+          linkFieldError(input, false);
+          flaggedInvalid.delete(input);
+        }
+        return true;
+      }
+
+      function initFormValidation() {
+        document.addEventListener("blur", (e) => syncFieldValidity(e.target), true);
+        document.addEventListener("input", (e) => {
+          if (e.target?.hasAttribute?.("aria-invalid")) syncFieldValidity(e.target);
+        });
+        document.addEventListener("invalid", (e) => {
+          if (!supportsUserInvalid) e.target.classList.add("user-invalid-fallback");
+          syncFieldValidity(e.target, true);
+        }, true);
+      }
+
+      // --- Snapshot Banner & Multi-Point Restore Dialog ---
       function renderSnapshotBanner() {
         const banner = document.getElementById("snapshot-banner");
+        const headline = document.getElementById("snapshot-headline");
         const meta = document.getElementById("snapshot-meta");
         const snap = state.snapshot;
         if (snap && snap.timestamp) {
-          meta.textContent = `Captured ${snap.timestamp} before "${snap.reason || "configuration change"}"`;
+          const countNote = snap.count > 1 ? ` (${snap.count} restore points saved)` : "";
+          headline.textContent = `Previous settings backed up${countNote}`;
+          meta.textContent = `Latest: ${snap.timestamp} before "${snap.reason || "configuration change"}"`;
           banner.hidden = false;
         } else {
           banner.hidden = true;
@@ -2095,13 +2415,19 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       function initRestoreDialog() {
         const dialog = document.getElementById("restore-dialog");
         const openBtn = document.getElementById("open-restore-btn");
+        const select = document.getElementById("restore-snapshot-select");
 
         openBtn.addEventListener("click", () => {
           const snap = state.snapshot;
-          if (snap) {
-            document.getElementById("restore-dialog-desc").textContent =
-              `This restores sysctl parameters, DNS resolvers, MTU, and service priority captured ${snap.timestamp} (before "${snap.reason || "last change"}").`;
-          }
+          const history = snap?.history || (snap ? [snap] : []);
+          select.replaceChildren();
+          history.forEach((item, idx) => {
+            const prefix = idx === 0 ? "Latest — " : (idx === history.length - 1 && history.length > 1 ? "Earliest — " : "");
+            select.append(el("option", {
+              value: item.id || item.timestamp,
+              textContent: `${prefix}${item.timestamp} (before "${item.reason}")`
+            }));
+          });
           dialog.showModal();
         });
 
@@ -2109,7 +2435,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           const choice = dialog.returnValue;
           dialog.returnValue = "";
           if (choice === "confirm") {
-            const res = await api("/api/snapshot/restore", "POST", {});
+            const chosenId = select.value || null;
+            const res = await api("/api/snapshot/restore", "POST", { id: chosenId });
             if (res.ok) {
               if (res.state) Object.assign(state, res.state);
               renderAllFromState();
@@ -2120,23 +2447,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
 
-        // Safari / WebKit fallback when closedBy is not implemented
         if (!("closedBy" in HTMLDialogElement.prototype)) {
-          let downOutside = false;
-          dialog.addEventListener("pointerdown", (e) => {
-            if (e.target !== dialog) {
-              downOutside = false;
-              return;
-            }
+          const outside = (e) => {
             const r = dialog.getBoundingClientRect();
-            downOutside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-          });
-          dialog.addEventListener("pointerup", (e) => {
-            if (!downOutside || e.target !== dialog) return;
-            const r = dialog.getBoundingClientRect();
-            const upOutside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-            if (upOutside) dialog.close("dismiss");
-          });
+            return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          };
+          let pressedOutside = false;
+          dialog.addEventListener("pointerdown", (e) => { pressedOutside = outside(e); });
+          dialog.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e)) dialog.close(); });
         }
       }
 
@@ -2151,21 +2469,22 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         for (const [key, meta] of Object.entries(keys)) {
           const curVal = current[key];
           const defVal = defaults[key];
-          const isModified = curVal !== null && curVal !== undefined && defVal !== undefined && String(curVal) !== String(defVal);
+          const unsupported = curVal === null || curVal === undefined;
+          const isModified = !unsupported && defVal !== undefined && String(curVal) !== String(defVal);
 
-          const tr = el("tr", {}, [
-            el("td", { textContent: meta.label }),
-            el("td", {}, [el("code", { textContent: key })]),
-            el("td", { className: "num-col mono", textContent: formatBytesHuman(key, curVal) }),
-            el("td", { className: "num-col mono", textContent: formatBytesHuman(key, defVal) }),
-            el("td", {}, [
-              el("span", {
-                className: `pill ${isModified ? "pill-ok" : "pill-info"}`,
-                textContent: curVal === null || curVal === undefined ? "Unsupported" : (isModified ? "Tuned" : "Default")
-              })
+          const stateCell = isModified
+            ? el("span", { className: "tag tag-ok", textContent: "Tuned" })
+            : el("span", { className: "state-muted", textContent: unsupported ? "Unsupported" : "Default" });
+
+          tbody.append(
+            el("tr", {}, [
+              el("td", { textContent: meta.label }),
+              el("td", {}, [el("code", { textContent: key })]),
+              el("td", { className: "num-col mono", textContent: formatBytesHuman(key, curVal) }),
+              el("td", { className: "num-col mono", textContent: formatBytesHuman(key, defVal) }),
+              el("td", {}, [stateCell])
             ])
-          ]);
-          tbody.append(tr);
+          );
         }
       }
 
@@ -2173,42 +2492,37 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       function updateHopUI(hop) {
         if (!hop) return;
 
-        // Mac / Link hop
         if (hop.link) {
           document.getElementById("hop-mac-metric").textContent = hop.link.headline || "Active";
           document.getElementById("hop-mac-sub").textContent = hop.link.detail || "";
           document.getElementById("hop-mac-dot").className = `dot dot-${statusClass(hop.link.status)}`;
         }
 
-        // Gateway hop
         if (hop.gateway) {
           document.getElementById("hop-gw-metric").textContent =
-            hop.gateway.rtt_ms !== null && hop.gateway.rtt_ms !== undefined
+            typeof hop.gateway.rtt_ms === "number"
               ? `${hop.gateway.rtt_ms.toFixed(1)} ms`
-              : (hop.gateway.ip ? "Timeout" : "None");
+              : (hop.gateway.ip ? "Filtered" : "None");
           document.getElementById("hop-gw-sub").textContent = hop.gateway.detail || "Default gateway";
           document.getElementById("hop-gw-dot").className = `dot dot-${statusClass(hop.gateway.status)}`;
         }
 
-        // Internet hop
         if (hop.internet) {
           document.getElementById("hop-inet-metric").textContent =
-            hop.internet.rtt_ms !== null && hop.internet.rtt_ms !== undefined
+            typeof hop.internet.rtt_ms === "number"
               ? `${hop.internet.rtt_ms.toFixed(1)} ms`
               : "Unreachable";
           document.getElementById("hop-inet-sub").textContent = hop.internet.detail || "1.1.1.1";
           document.getElementById("hop-inet-dot").className = `dot dot-${statusClass(hop.internet.status)}`;
         }
 
-        // DNS hop
         if (hop.dns) {
           document.getElementById("hop-dns-metric").textContent =
-            hop.dns.ms !== null && hop.dns.ms !== undefined ? `${Math.round(hop.dns.ms)} ms` : "Failed";
+            typeof hop.dns.ms === "number" ? `${Math.round(hop.dns.ms)} ms` : "Failed";
           document.getElementById("hop-dns-sub").textContent = hop.dns.detail || "System resolver";
           document.getElementById("hop-dns-dot").className = `dot dot-${statusClass(hop.dns.status)}`;
         }
 
-        // Overall health dot in sidebar
         const statuses = [hop.link?.status, hop.gateway?.status, hop.internet?.status, hop.dns?.status];
         let overall = "OK";
         if (statuses.includes("ERROR")) overall = "ERROR";
@@ -2216,67 +2530,111 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         document.getElementById("link-health-dot").className = `dot dot-${statusClass(overall)}`;
         document.getElementById("link-health-text").textContent =
-          overall === "OK" ? "Path healthy" : (overall === "WARNING" ? "Bottleneck detected" : "Link fault");
+          overall === "OK" ? "Path healthy" : (overall === "WARNING" ? "Attention needed" : "Link fault");
 
-        const pill = document.getElementById("path-updated-pill");
-        pill.className = `pill pill-${statusClass(overall)}`;
-        pill.textContent = statusLabel(overall);
+        const tag = document.getElementById("path-updated-tag");
+        tag.className = `tag tag-${statusClass(overall)}`;
+        tag.textContent = statusLabel(overall);
 
         if (hop.gateway?.rtt_ms !== undefined || hop.internet?.rtt_ms !== undefined) {
-          pushWaveSample(hop.gateway?.rtt_ms ?? null, hop.internet?.rtt_ms ?? null);
+          pushWaveSample(hop.gateway?.rtt_ms ?? null, hop.internet?.rtt_ms ?? null, hop.internet?.rtt_ms === null);
         }
       }
 
-      function pushWaveSample(gwMs, inetMs) {
-        waveSamples.push({ gw: gwMs, inet: inetMs });
+      function pushWaveSample(gwMs, inetMs, inetLost = false) {
+        waveSamples.push({ gw: gwMs, inet: inetMs, lost: Boolean(inetLost) });
         if (waveSamples.length > 60) waveSamples.shift();
         renderWaveform();
+      }
+
+      function computeStddev(nums) {
+        if (nums.length < 2) return 0;
+        const mean = nums.reduce((a, b) => a + b, 0) / nums.length;
+        const variance = nums.reduce((acc, v) => acc + (v - mean) ** 2, 0) / nums.length;
+        return Math.sqrt(variance);
       }
 
       function renderWaveform() {
         const gwLine = document.getElementById("wave-gw-line");
         const inetLine = document.getElementById("wave-inet-line");
-        const gwLegend = document.getElementById("legend-gw-text");
-        const inetLegend = document.getElementById("legend-inet-text");
-        const scaleLegend = document.getElementById("legend-scale-text");
+        const inetArea = document.getElementById("wave-inet-area");
+        const inetDot = document.getElementById("wave-inet-dot");
 
         if (!waveSamples.length) {
           gwLine.setAttribute("points", "");
           inetLine.setAttribute("points", "");
+          inetArea.setAttribute("points", "");
+          inetDot.setAttribute("cx", "-10");
           return;
         }
 
-        const vals = [];
-        for (const s of waveSamples) {
-          if (typeof s.gw === "number") vals.push(s.gw);
-          if (typeof s.inet === "number") vals.push(s.inet);
-        }
-        const ceiling = Math.max(25, ...(vals.length ? vals : [25])) * 1.18;
-        scaleLegend.textContent = `0–${Math.round(ceiling)} ms scale (${waveSamples.length}/60 samples)`;
+        const inetVals = waveSamples.map((s) => s.inet).filter((v) => typeof v === "number");
+        const allVals = [
+          ...inetVals,
+          ...waveSamples.map((s) => s.gw).filter((v) => typeof v === "number")
+        ];
+        const rawMax = Math.max(20, ...(allVals.length ? allVals : [20]));
+        const ceiling = Math.ceil((rawMax * 1.2) / 10) * 10;
+
+        document.getElementById("wave-y-top").textContent = `${ceiling} ms`;
+        document.getElementById("wave-y-mid").textContent = `${Math.round(ceiling / 2)} ms`;
+        document.getElementById("legend-scale-text").textContent = `${waveSamples.length}/60 samples`;
 
         const last = waveSamples[waveSamples.length - 1];
-        gwLegend.textContent = typeof last.gw === "number" ? `Gateway RTT: ${last.gw.toFixed(1)} ms` : "Gateway RTT: —";
-        inetLegend.textContent = typeof last.inet === "number" ? `Internet RTT: ${last.inet.toFixed(1)} ms` : "Internet RTT: —";
+        document.getElementById("legend-gw-text").textContent =
+          typeof last.gw === "number" ? `Gateway RTT: ${last.gw.toFixed(1)} ms` : "Gateway RTT: —";
+        document.getElementById("legend-inet-text").textContent =
+          typeof last.inet === "number" ? `Internet RTT: ${last.inet.toFixed(1)} ms` : "Internet RTT: —";
 
-        const width = 720;
-        const height = 128;
-        const padY = 10;
-        const stepX = width / 59;
+        const jitter = computeStddev(inetVals);
+        const lostCount = waveSamples.filter((s) => s.lost).length;
+        const lossPct = Math.round((lostCount / waveSamples.length) * 100);
+        document.getElementById("legend-jitter-text").textContent =
+          inetVals.length >= 2 ? `Jitter: ${jitter.toFixed(1)} ms` : "Jitter: —";
+        document.getElementById("legend-loss-text").textContent = `Loss: ${lossPct}%`;
 
-        const buildPoints = (field) => {
+        const plotW = 712;
+        const topY = 24;
+        const botY = 144;
+        const spanY = botY - topY;
+        const stepX = plotW / 59;
+
+        const coordsFor = (field) => {
           const pts = [];
           waveSamples.forEach((s, idx) => {
             const v = s[field];
             if (typeof v !== "number") return;
             const x = idx * stepX;
-            const y = height - padY - (Math.min(v, ceiling) / ceiling) * (height - padY * 2);
-            pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+            const y = botY - (Math.min(v, ceiling) / ceiling) * spanY;
+            pts.push([x, y]);
           });
-          return pts.join(" ");
+          return pts;
         };
 
-        gwLine.setAttribute("points", buildPoints("gw"));
-        inetLine.setAttribute("points", buildPoints("inet"));
+        const gwCoords = coordsFor("gw");
+        const inetCoords = coordsFor("inet");
+
+        gwLine.setAttribute("points", gwCoords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "));
+        inetLine.setAttribute("points", inetCoords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "));
+
+        if (inetCoords.length >= 2) {
+          const firstX = inetCoords[0][0].toFixed(1);
+          const lastX = inetCoords[inetCoords.length - 1][0].toFixed(1);
+          const poly = [
+            `${firstX},${botY}`,
+            ...inetCoords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`),
+            `${lastX},${botY}`
+          ].join(" ");
+          inetArea.setAttribute("points", poly);
+        } else {
+          inetArea.setAttribute("points", "");
+        }
+
+        if (inetCoords.length) {
+          const [lx, ly] = inetCoords[inetCoords.length - 1];
+          inetDot.setAttribute("cx", lx.toFixed(1));
+          inetDot.setAttribute("cy", ly.toFixed(1));
+        }
       }
 
       async function runPathProbe(quiet = false) {
@@ -2294,12 +2652,12 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       async function tickLivePulse() {
-        if (liveProbeInFlight) return;
+        if (liveProbeInFlight || diagBusy) return;
         liveProbeInFlight = true;
         try {
           const res = await api("/api/pulse");
-          if (res.ok) {
-            pushWaveSample(res.gw_ms, res.inet_ms);
+          if (res.ok && !res.skipped) {
+            pushWaveSample(res.gw_ms, res.inet_ms, res.inet_lost);
             if (typeof res.gw_ms === "number") {
               document.getElementById("hop-gw-metric").textContent = `${res.gw_ms.toFixed(1)} ms`;
             }
@@ -2327,6 +2685,47 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         });
       }
 
+      // --- BDP Calculator ---
+      function computeBdpLocal(bwMbps, rttMs) {
+        const bw = Math.max(1, Math.min(100000, Number(bwMbps) || 500));
+        const rtt = Math.max(0.5, Math.min(2000, Number(rttMs) || 20));
+        const bdpBytes = Math.round(bw * rtt * 125);
+        const target = Math.max(4194304, bdpBytes * 2);
+        const autoMax = target <= 4194304 ? 4194304 : (target <= 8388608 ? 8388608 : 16777216);
+        const maxsockbuf = Math.min(33554432, Math.max(8388608, autoMax * 2));
+        let winScale = 3;
+        while (winScale < 8 && (65535 << winScale) < autoMax) winScale += 1;
+        const initBuf = bw <= 250 ? 131072 : (bw <= 1000 ? 262144 : 524288);
+        const udpRecv = bw <= 250 ? 786896 : (bw <= 1000 ? 2097152 : 4194304);
+        const bdpDisp = bdpBytes >= 1048576
+          ? `${(bdpBytes / 1048576).toFixed(2)} MB`
+          : `${Math.round(bdpBytes / 1024)} KB`;
+
+        return {
+          bdpDisp,
+          autoMb: autoMax / 1048576,
+          winScale,
+          recommended: {
+            "kern.ipc.maxsockbuf": maxsockbuf,
+            "net.inet.tcp.autorcvbufmax": autoMax,
+            "net.inet.tcp.autosndbufmax": autoMax,
+            "net.inet.tcp.sendspace": initBuf,
+            "net.inet.tcp.recvspace": initBuf,
+            "net.inet.tcp.win_scale_factor": winScale,
+            "net.inet.udp.recvspace": udpRecv
+          }
+        };
+      }
+
+      function renderBdpAdvisor() {
+        const bw = document.getElementById("bdp-bw-input").value;
+        const rtt = document.getElementById("bdp-rtt-input").value;
+        const res = computeBdpLocal(bw, rtt);
+        latestBdpRecommended = res.recommended;
+        document.getElementById("bdp-summary-text").textContent =
+          `In-flight BDP: ${res.bdpDisp} — recommends ${res.autoMb} MB auto-buffers (scale factor ${res.winScale}, maxsockbuf ${res.recommended["kern.ipc.maxsockbuf"] / 1048576} MB)`;
+      }
+
       // --- Diagnostics ---
       function setDiagBusy(busy, labelText = "", step = 0, total = 8) {
         diagBusy = busy;
@@ -2344,7 +2743,47 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           lbl.textContent = labelText;
         } else {
           prog.hidden = true;
+          diagAbortController = null;
         }
+      }
+
+      function renderSynthesisBanner(syn) {
+        currentSynthesis = syn;
+        const card = document.getElementById("diag-synthesis-card");
+        if (!syn) {
+          card.hidden = true;
+          return;
+        }
+        card.hidden = false;
+        card.dataset.status = syn.status || "OK";
+        document.getElementById("syn-dot").className = `dot dot-${statusClass(syn.status)}`;
+        document.getElementById("syn-headline").textContent = syn.headline || "";
+        document.getElementById("syn-detail").textContent = syn.detail || "";
+        const c = syn.counts || {};
+        document.getElementById("syn-counts").textContent =
+          `${c.ok || 0} healthy · ${c.warning || 0} warning · ${c.error || 0} fault`;
+
+        const actBox = document.getElementById("syn-actions");
+        actBox.replaceChildren();
+        if (syn.actions && syn.actions.length) {
+          actBox.hidden = false;
+          for (const act of syn.actions) {
+            const btn = el("button", { type: "button", className: "btn btn-primary btn-sm", textContent: act.label });
+            btn.addEventListener("click", () => executeInlineAction(act, btn));
+            actBox.append(btn);
+          }
+        } else {
+          actBox.hidden = true;
+        }
+
+        // Pre-populate BDP Advisor with live measured bandwidth/RTT when available
+        if (typeof syn.measured_downlink_mbps === "number" && syn.measured_downlink_mbps > 1) {
+          document.getElementById("bdp-bw-input").value = String(Math.round(syn.measured_downlink_mbps));
+        }
+        if (typeof syn.measured_rtt_ms === "number" && syn.measured_rtt_ms > 0.5) {
+          document.getElementById("bdp-rtt-input").value = String(Math.round(syn.measured_rtt_ms * 10) / 10);
+        }
+        renderBdpAdvisor();
       }
 
       function createReportCard(rep) {
@@ -2354,7 +2793,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           el("div", { className: "diag-title-row" }, [
             el("span", { className: `dot dot-${stClass}`, "aria-hidden": "true" }),
             el("h3", { className: "card-title", textContent: rep.title }),
-            el("span", { className: `pill pill-${stClass}`, textContent: statusLabel(rep.status) })
+            el("span", { className: `tag tag-${stClass}`, textContent: statusLabel(rep.status) })
           ]),
           el("p", { className: "diag-summary", textContent: rep.summary })
         ]);
@@ -2367,10 +2806,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         if (rep.findings && rep.findings.length) {
           const dl = el("dl", { className: "findings-grid" });
           for (const item of rep.findings) {
+            const valStr = String(item.value ?? "");
             dl.append(
-              el("div", { className: "finding-item" }, [
+              el("div", {
+                className: "finding-item",
+                dataset: valStr.length > 44 ? { wide: "true" } : {}
+              }, [
                 el("dt", { className: "finding-key", textContent: item.key }),
-                el("dd", { className: "finding-val", textContent: item.value })
+                el("dd", { className: "finding-val", textContent: valStr })
               ])
             );
           }
@@ -2378,12 +2821,12 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         if (rep.issues && rep.issues.length) {
-          const ul = el("ul", { className: "issue-list" });
+          const ul = el("ul", { className: "issue-list", role: "list" });
           for (const iss of rep.issues) {
             const sevTone = statusClass(iss.severity);
             ul.append(
               el("li", { className: "issue-item", dataset: { sev: iss.severity } }, [
-                el("span", { className: `pill pill-${sevTone}`, textContent: statusLabel(iss.severity) }),
+                el("span", { className: `tag tag-${sevTone}`, textContent: statusLabel(iss.severity) }),
                 el("span", { textContent: iss.description })
               ])
             );
@@ -2398,7 +2841,6 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           cardChildren.push(recs);
         }
 
-        // Inline 1-click remediation buttons
         if (rep.actions && rep.actions.length) {
           const actRow = el("div", { className: "btn-row" });
           for (const act of rep.actions) {
@@ -2413,7 +2855,6 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           cardChildren.push(actRow);
         }
 
-        // Native <details> + <summary> raw CLI disclosure (no headings inside summary)
         const rawText = (rep.raw || "").trim() || "(no output)";
         const copyBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", textContent: "Copy raw output" });
         copyBtn.addEventListener("click", async () => {
@@ -2443,15 +2884,193 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         details.addEventListener("toggle", syncExpandAllButtonState);
         cardChildren.push(details);
 
-        return el("article", { className: "diag-card" }, cardChildren);
+        const hasActionableIssue = (rep.issues || []).some((i) => i.severity === "ERROR" || i.severity === "WARNING");
+        const slotIdx = rep.check_id ? CHECK_ORDER.indexOf(rep.check_id) : 99;
+        const article = el("article", {
+          className: "diag-card",
+          dataset: {
+            hasIssue: hasActionableIssue ? "true" : "false",
+            slotIndex: String(slotIdx >= 0 ? slotIdx : 99)
+          }
+        }, cardChildren);
+        if (filterIssuesOnly && !hasActionableIssue) {
+          article.hidden = true;
+        }
+        return article;
       }
 
-      function appendReportCard(rep, clearFirst = false) {
-        const container = document.getElementById("diag-results");
-        if (clearFirst || container.querySelector(".empty-state")) {
-          container.replaceChildren();
+      function synthesizeReportsLocal(reports) {
+        if (!reports || !reports.length) return null;
+        const byTitle = {};
+        for (const r of reports) {
+          if (r && r.title) byTitle[r.title] = r;
         }
-        container.append(createReportCard(rep));
+        const pingRep = byTitle["Gateway + Internet Ping"];
+        const wifiRep = byTitle["Wi-Fi Link Info"];
+        let wiredActive = false;
+        if (pingRep && pingRep.status === "OK" && wifiRep) {
+          const ws = (wifiRep.summary || "").toLowerCase();
+          if (ws.includes("not connected") || ws.includes("off") || ws.includes("disconnected")) {
+            wiredActive = true;
+          }
+        }
+
+        const counts = { ok: 0, warning: 0, error: 0, info: 0 };
+        for (const r of reports) {
+          let st = (r.status || "INFO").toLowerCase();
+          if (wiredActive && r.title === "Wi-Fi Link Info" && st === "warning") st = "info";
+          counts[st in counts ? st : "info"] += 1;
+        }
+
+        const priorityTitles = [
+          "Interfaces + MTU",
+          "Service Order + Proxies",
+          "Wi-Fi Link Info",
+          "Gateway + Internet Ping",
+          "Path MTU Discovery",
+          "DNS Lookup",
+          "Network Quality Test",
+          "TCP Stack + Interface Stats"
+        ];
+        const ordered = [];
+        const seen = new Set();
+        for (const t of priorityTitles) {
+          if (byTitle[t]) {
+            ordered.push(byTitle[t]);
+            seen.add(t);
+          }
+        }
+        for (const r of reports) {
+          if (!seen.has(r.title)) ordered.push(r);
+        }
+
+        let primaryIssue = null;
+        let primaryTitle = null;
+        let primarySeverity = null;
+        for (const sev of ["ERROR", "WARNING"]) {
+          for (const r of ordered) {
+            if (wiredActive && r.title === "Wi-Fi Link Info") continue;
+            for (const iss of r.issues || []) {
+              if (iss.severity === sev) {
+                primaryIssue = iss.description;
+                primaryTitle = r.title;
+                primarySeverity = sev;
+                break;
+              }
+            }
+            if (primaryIssue) break;
+          }
+          if (primaryIssue) break;
+        }
+
+        const actions = [];
+        const seenLabels = new Set();
+        for (const r of ordered) {
+          if (wiredActive && r.title === "Wi-Fi Link Info") continue;
+          for (const act of r.actions || []) {
+            if (act.label && !seenLabels.has(act.label)) {
+              seenLabels.add(act.label);
+              actions.push(act);
+            }
+          }
+        }
+
+        const nqMeta = byTitle["Network Quality Test"]?.meta || {};
+        const pingMeta = byTitle["Gateway + Internet Ping"]?.meta || {};
+        const measuredBw = nqMeta.downlink_mbps;
+        const measuredRtt = nqMeta.idle_ms || pingMeta.inet_stats?.avg;
+
+        let status = "OK";
+        let headline = "";
+        let detail = "";
+        if (primaryIssue) {
+          const shortIssue = primaryIssue.split(". ", 1)[0].replace(/\.$/, "");
+          status = primarySeverity;
+          headline = `Primary bottleneck in ${primaryTitle}: ${shortIssue}`;
+          detail = primaryIssue;
+        } else {
+          const bits = [];
+          if (typeof measuredBw === "number") bits.push(`${Math.round(measuredBw)} Mbps downlink`);
+          if (nqMeta.resp_rating) bits.push(`${String(nqMeta.resp_rating).toLowerCase()} responsiveness`);
+          if (typeof measuredRtt === "number") bits.push(`${measuredRtt.toFixed(1)} ms base RTT`);
+          const suffix = bits.length ? ` (${bits.join(", ")})` : "";
+          headline = `No misconfigurations or physical bottlenecks detected across ${reports.length} check${reports.length === 1 ? "" : "s"}${suffix}`;
+          detail = "Link negotiation, routing order, MTU, DNS lookup, and ICMP reachability are healthy.";
+        }
+
+        return {
+          status,
+          headline,
+          detail,
+          counts,
+          actions: actions.slice(0, 4),
+          measured_downlink_mbps: measuredBw,
+          measured_rtt_ms: measuredRtt
+        };
+      }
+
+      function applyIssueFilter() {
+        const container = document.getElementById("diag-results");
+        const cards = [...container.querySelectorAll("article.diag-card")];
+        let visibleCount = 0;
+        for (const card of cards) {
+          const hide = filterIssuesOnly && card.dataset.hasIssue !== "true";
+          card.hidden = hide;
+          if (!hide) visibleCount += 1;
+        }
+        const existingFilterEmpty = document.getElementById("diag-filter-empty");
+        const hasPending = Boolean(container.querySelector(".diag-card-pending"));
+        if (filterIssuesOnly && cards.length > 0 && visibleCount === 0 && !hasPending) {
+          if (!existingFilterEmpty) {
+            container.append(
+              el("div", {
+                id: "diag-filter-empty",
+                className: "empty-state",
+                textContent: "No warnings or faults detected in the completed checks — turn off Issues only to view all healthy reports"
+              })
+            );
+          }
+        } else if (existingFilterEmpty) {
+          existingFilterEmpty.remove();
+        }
+      }
+
+      function upsertReportCard(rep) {
+        const slotIdx = rep.check_id ? CHECK_ORDER.indexOf(rep.check_id) : 99;
+        const normSlot = slotIdx >= 0 ? slotIdx : 99;
+
+        const idx = collectedReports.findIndex((r) => r.title === rep.title);
+        if (idx >= 0) collectedReports[idx] = rep;
+        else collectedReports.push(rep);
+        collectedReports.sort((a, b) => {
+          const ai = a.check_id ? CHECK_ORDER.indexOf(a.check_id) : 99;
+          const bi = b.check_id ? CHECK_ORDER.indexOf(b.check_id) : 99;
+          return (ai >= 0 ? ai : 99) - (bi >= 0 ? bi : 99);
+        });
+        document.getElementById("export-report-btn").disabled = collectedReports.length === 0;
+
+        const container = document.getElementById("diag-results");
+        for (const initialEmpty of container.querySelectorAll(".empty-state:not(#diag-filter-empty)")) {
+          initialEmpty.remove();
+        }
+
+        const slotId = rep.check_id ? `diag-slot-${rep.check_id}` : null;
+        const existingSlot = slotId ? document.getElementById(slotId) : null;
+        const newCard = createReportCard(rep);
+        if (slotId) newCard.id = slotId;
+
+        if (existingSlot) {
+          existingSlot.replaceWith(newCard);
+        } else {
+          const nextSibling = [...container.querySelectorAll(".diag-card")].find(
+            (elNode) => Number(elNode.dataset.slotIndex ?? 99) > normSlot
+          );
+          if (nextSibling) container.insertBefore(newCard, nextSibling);
+          else container.append(newCard);
+        }
+
+        renderSynthesisBanner(synthesizeReportsLocal(collectedReports));
+        applyIssueFilter();
       }
 
       function syncExpandAllButtonState() {
@@ -2460,32 +3079,44 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         if (!disclosures.length) {
           allRawExpanded = false;
           expandBtn.setAttribute("aria-expanded", "false");
-          expandBtn.textContent = "Expand all raw output";
+          expandBtn.textContent = "Expand raw";
           return;
         }
         const everyOpen = disclosures.every((d) => d.open);
         allRawExpanded = everyOpen;
         expandBtn.setAttribute("aria-expanded", String(everyOpen));
-        expandBtn.textContent = everyOpen ? "Collapse all raw output" : "Expand all raw output";
+        expandBtn.textContent = everyOpen ? "Collapse raw" : "Expand raw";
+      }
+
+      async function cancelActiveDiagnostics() {
+        if (diagAbortController) {
+          diagAbortController.abort();
+        }
+        await api("/api/diag/cancel", "POST", {}).catch(() => {});
       }
 
       async function runSingleCheck(checkName) {
         if (diagBusy) return;
         switchView("diagnostics");
+        diagAbortController = new AbortController();
         const isSlow = checkName === "networkquality";
         setDiagBusy(
           true,
-          isSlow ? "Running networkQuality saturation test (~20–30s)..." : `Running ${checkName} check...`,
+          isSlow ? "Running networkQuality saturation test (~20–30s)" : `Running ${CHECK_LABELS[checkName] || checkName}`,
           0,
           1
         );
         try {
-          const res = await api(`/api/diag/${encodeURIComponent(checkName)}`, "POST", {});
+          const res = await api(`/api/diag/${encodeURIComponent(checkName)}`, "POST", {}, diagAbortController.signal);
           if (res.ok && res.report) {
-            appendReportCard(res.report, false);
+            upsertReportCard(res.report);
             announce(`Completed ${res.report.title}: ${res.report.status}`);
-          } else {
+          } else if (res.error !== "Cancelled") {
             showNotice(res.error || "Diagnostic check failed.", "error");
+          }
+        } catch (err) {
+          if (err.name !== "AbortError") {
+            showNotice(`Check interrupted: ${err.message}`, "error");
           }
         } finally {
           setDiagBusy(false);
@@ -2495,14 +3126,32 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       async function runAllChecks() {
         if (diagBusy) return;
         switchView("diagnostics");
+        collectedReports = [];
+        renderSynthesisBanner(null);
+        document.getElementById("export-report-btn").disabled = true;
+
         const container = document.getElementById("diag-results");
         container.replaceChildren();
-        setDiagBusy(true, "Running parallel link, routing, DNS, and MTU checks (1/8)...", 0, 8);
+        CHECK_ORDER.forEach((cid, idx) => {
+          const label = CHECK_LABELS[cid] || cid;
+          container.append(
+            el("div", {
+              id: `diag-slot-${cid}`,
+              className: "diag-card diag-card-pending",
+              dataset: { slotIndex: String(idx) },
+              textContent: `Pending: ${label}`
+            })
+          );
+        });
+
+        diagAbortController = new AbortController();
+        setDiagBusy(true, "Running parallel link, routing, DNS, and MTU checks (0/8)", 0, 8);
 
         try {
           const res = await fetch("/api/diag-all", {
             method: "POST",
-            headers: { "X-Session-Token": TOKEN }
+            headers: { "X-Session-Token": TOKEN },
+            signal: diagAbortController.signal
           });
           if (!res.ok || !res.body) {
             showNotice(`Failed to start diagnostics (${res.status})`, "error");
@@ -2527,19 +3176,84 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
                 setDiagBusy(true, msg.message, completed, msg.total || 8);
               } else if (msg.type === "report") {
                 completed += 1;
-                appendReportCard(msg.report, false);
+                upsertReportCard(msg.report);
                 setDiagBusy(true, `Completed ${completed}/8: ${msg.report.title}`, completed, 8);
+              } else if (msg.type === "synthesis") {
+                renderSynthesisBanner(msg.synthesis);
               } else if (msg.type === "hop") {
                 updateHopUI(msg.hop);
+              } else if (msg.type === "cancelled") {
+                break;
               }
             }
           }
-          announce("Completed all 8 network diagnostic checks.");
+          // Remove any remaining pending placeholders if stopped early
+          for (const pending of container.querySelectorAll(".diag-card-pending")) {
+            pending.remove();
+          }
+          applyIssueFilter();
+          announce("Completed network diagnostic checks.");
         } catch (err) {
-          showNotice(`Diagnostic stream interrupted: ${err.message}`, "error");
+          for (const pending of container.querySelectorAll(".diag-card-pending")) {
+            pending.remove();
+          }
+          applyIssueFilter();
+          if (err.name === "AbortError") {
+            announce("Diagnostic checks stopped.");
+          } else {
+            showNotice(`Diagnostic stream interrupted: ${err.message}`, "error");
+          }
         } finally {
           setDiagBusy(false);
         }
+      }
+
+      function exportMarkdownReport() {
+        if (!collectedReports.length) return;
+        const now = new Date().toISOString().replace("T", " ").slice(0, 19);
+        const lines = [
+          "# TCP Optimizer Diagnostic Report",
+          `Generated: ${now} · macOS ${state.platform_version || ""}`,
+          ""
+        ];
+        if (currentSynthesis) {
+          lines.push("## Path Diagnosis");
+          lines.push(`- **Status**: ${currentSynthesis.status}`);
+          lines.push(`- **Summary**: ${currentSynthesis.headline}`);
+          lines.push(`- **Detail**: ${currentSynthesis.detail}`);
+          lines.push("");
+        }
+        lines.push("## Kernel TCP/UDP Parameters");
+        for (const [k, v] of Object.entries(state.sysctls || {})) {
+          lines.push(`- \`${k}\`: ${v ?? "unavailable"}`);
+        }
+        lines.push("");
+        for (const rep of collectedReports) {
+          lines.push(`## ${rep.title} [${rep.status}]`);
+          lines.push(rep.summary);
+          lines.push("");
+          if (rep.findings?.length) {
+            for (const f of rep.findings) lines.push(`- **${f.key}**: ${f.value}`);
+            lines.push("");
+          }
+          if (rep.issues?.length) {
+            lines.push("### Detected Issues");
+            for (const iss of rep.issues) lines.push(`- [${iss.severity}] ${iss.description}`);
+            lines.push("");
+          }
+        }
+        const md = lines.join("\n");
+        const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = el("a", {
+          href: url,
+          download: `tcp-optimizer-report-${now.slice(0, 10)}.md`
+        });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showNotice("Exported Markdown diagnostic report.", "ok");
       }
 
       async function executeInlineAction(act, btn) {
@@ -2562,7 +3276,6 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       // --- Quick Fixes ---
       function renderServices() {
         const select = document.getElementById("service-select");
-        const summary = document.getElementById("selected-service-summary");
         const orderPreview = document.getElementById("service-order-preview");
         const services = state.services || [];
 
@@ -2585,7 +3298,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         orderPreview.textContent = services.length
           ? `Current priority: ${services.map((s, i) => `${i + 1}. ${s.name}${s.device ? ` (${s.device})` : ""}`).join(" → ")}`
-          : "No enabled network services detected.";
+          : "No enabled network services detected";
 
         updateSelectedServiceSummary();
       }
@@ -2596,7 +3309,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         summary.replaceChildren();
         const svc = (state.services || []).find((s) => s.name === select.value);
         if (!svc) {
-          summary.append(el("div", { className: "field-hint", textContent: "No service selected." }));
+          summary.append(el("div", { className: "field-hint", textContent: "No service selected" }));
           return;
         }
         const pairs = [
@@ -2607,8 +3320,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         for (const [k, v] of pairs) {
           summary.append(
             el("div", { className: "finding-item" }, [
-              el("div", { className: "finding-key", textContent: k }),
-              el("div", { className: "finding-val", textContent: v })
+              el("dt", { className: "finding-key", textContent: k }),
+              el("dd", { className: "finding-val", textContent: v })
             ])
           );
         }
@@ -2654,17 +3367,18 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             }
           });
 
-          const card = el("div", {
-            className: "preset-card",
-            dataset: { selected: isSelected ? "true" : "false" }
-          }, [
-            el("div", {}, [
-              el("h3", { className: "card-title", textContent: name }),
-              el("p", { className: "card-desc", textContent: PRESET_DESCRIPTIONS[name] || "" })
-            ]),
-            el("div", { className: "btn-row" }, [previewBtn, applyBtn])
-          ]);
-          grid.append(card);
+          grid.append(
+            el("div", {
+              className: "preset-card",
+              dataset: { selected: isSelected ? "true" : "false" }
+            }, [
+              el("div", {}, [
+                el("h3", { className: "card-title", textContent: name }),
+                el("p", { className: "card-desc", textContent: PRESET_DESCRIPTIONS[name] || "" })
+              ]),
+              el("div", { className: "btn-row" }, [previewBtn, applyBtn])
+            ])
+          );
         }
         renderPresetDiff(selectedPresetPreview);
       }
@@ -2695,7 +3409,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         if (count === 0) {
           tbody.append(
             el("tr", {}, [
-              el("td", { colspan: "3", className: "field-hint", textContent: `All parameters in '${name}' already match live kernel values.` })
+              el("td", { colspan: "3", className: "field-hint", textContent: `All parameters in '${name}' already match live kernel values` })
             ])
           );
         }
@@ -2711,33 +3425,44 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         for (const [key, meta] of Object.entries(keys)) {
           const inputId = `sysctl-${key.replace(/\./g, "-")}`;
           const hintId = `${inputId}-hint`;
+          const errorId = `${inputId}-error`;
           const curVal = current[key] ?? "";
 
           const input = el("input", {
             type: "number",
             id: inputId,
+            name: key,
             className: "text-input num-input",
             min: meta.min,
             max: meta.max,
+            step: "1",
             value: curVal,
+            "aria-invalid": "false",
             "aria-describedby": hintId,
-            dataset: { key, orig: curVal === null ? "" : String(curVal) }
+            dataset: { key, orig: curVal === null ? "" : String(curVal), error: errorId }
           });
           input.addEventListener("input", updateSysctlDirtyState);
 
-          const row = el("div", { className: "sysctl-row" }, [
-            el("div", { className: "field-group" }, [
-              el("label", { className: "field-label", for: inputId, textContent: meta.label }),
-              el("code", { className: "sysctl-key", textContent: key }),
-              el("span", {
-                id: hintId,
-                className: "field-hint",
-                textContent: `${meta.help} Safe range: ${meta.min.toLocaleString()}–${meta.max.toLocaleString()}.`
-              })
-            ]),
-            input
-          ]);
-          list.append(row);
+          const errorDiv = el("div", {
+            id: errorId,
+            className: "error-msg",
+            textContent: `Enter an integer from ${meta.min.toLocaleString()} to ${meta.max.toLocaleString()}.`
+          });
+
+          list.append(
+            el("div", { className: "sysctl-row" }, [
+              el("div", { className: "field-group" }, [
+                el("label", { className: "field-label", for: inputId, textContent: meta.label }),
+                el("code", { className: "sysctl-key", textContent: key }),
+                el("span", {
+                  id: hintId,
+                  className: "field-hint",
+                  textContent: `${meta.help} Range: ${meta.min.toLocaleString()}–${meta.max.toLocaleString()}`
+                })
+              ]),
+              el("div", { className: "sysctl-input-col" }, [input, errorDiv])
+            ])
+          );
         }
         updateSysctlDirtyState();
       }
@@ -2767,24 +3492,29 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       function renderPersistence() {
-        const pill = document.getElementById("persistence-pill");
+        const tag = document.getElementById("persistence-tag");
         const select = document.getElementById("persist-preset-select");
         const p = state.persistence || {};
 
         select.replaceChildren();
+        select.append(el("option", { value: "Current live values", textContent: "Current live kernel values" }));
         for (const name of Object.keys(state.presets || {})) {
+          if (name.includes("reset")) continue;
           select.append(el("option", { value: name, textContent: name }));
         }
-        if (state.presets && "Balanced Gigabit" in state.presets) {
+
+        if (p.profile && [...select.options].some((o) => o.value === p.profile)) {
+          select.value = p.profile;
+        } else if (state.presets && "Balanced Gigabit" in state.presets) {
           select.value = "Balanced Gigabit";
         }
 
         if (p.installed) {
-          pill.className = "pill pill-ok";
-          pill.textContent = p.legacy ? "Legacy daemon installed" : "Installed at boot";
+          tag.className = "tag tag-ok";
+          tag.textContent = p.profile ? `Installed: ${p.profile}` : (p.legacy ? "Legacy daemon installed" : "Installed at boot");
         } else {
-          pill.className = "pill pill-info";
-          pill.textContent = "Not installed";
+          tag.className = "tag tag-info";
+          tag.textContent = "Not installed";
         }
       }
 
@@ -2793,38 +3523,43 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         const base = state.baseline_findings || [];
         const baseBox = document.getElementById("baseline-summary-box");
         const baseGrid = document.getElementById("baseline-findings-grid");
+        const baseTs = document.getElementById("baseline-ts-tag");
         const cmpBtn = document.getElementById("run-compare-btn");
+        const clrBtn = document.getElementById("clear-baseline-btn");
 
         if (base.length) {
           baseBox.hidden = false;
           cmpBtn.disabled = false;
+          clrBtn.hidden = false;
+          baseTs.textContent = state.baseline_timestamp ? `Captured ${state.baseline_timestamp}` : "";
           baseGrid.replaceChildren();
           for (const item of base) {
             baseGrid.append(
               el("div", { className: "finding-item" }, [
-                el("div", { className: "finding-key", textContent: item.key }),
-                el("div", { className: "finding-val", textContent: item.value })
+                el("dt", { className: "finding-key", textContent: item.key }),
+                el("dd", { className: "finding-val", textContent: item.value })
               ])
             );
           }
         } else {
           baseBox.hidden = true;
           cmpBtn.disabled = true;
+          clrBtn.hidden = true;
         }
       }
 
       function renderComparisonReport(rep) {
         const card = document.getElementById("comparison-card");
         const summary = document.getElementById("comparison-summary-text");
-        const pill = document.getElementById("comparison-verdict-pill");
+        const tag = document.getElementById("comparison-verdict-tag");
         const bars = document.getElementById("comparison-bars");
         const tbody = document.getElementById("comparison-tbody");
 
         card.hidden = false;
         summary.textContent = rep.summary;
         const tone = statusClass(rep.status);
-        pill.className = `pill pill-${tone}`;
-        pill.textContent = statusLabel(rep.status);
+        tag.className = `tag tag-${tone}`;
+        tag.textContent = statusLabel(rep.status);
 
         bars.replaceChildren();
         tbody.replaceChildren();
@@ -2839,7 +3574,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           const svgNS = "http://www.w3.org/2000/svg";
           const svg = document.createElementNS(svgNS, "svg");
           svg.setAttribute("class", "delta-bars-svg");
-          svg.setAttribute("viewBox", "0 0 340 26");
+          svg.setAttribute("viewBox", "0 0 340 28");
           svg.setAttribute("preserveAspectRatio", "none");
           svg.setAttribute("aria-hidden", "true");
 
@@ -2847,16 +3582,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           r1.setAttribute("x", "0");
           r1.setAttribute("y", "2");
           r1.setAttribute("width", String(beforeW));
-          r1.setAttribute("height", "9");
+          r1.setAttribute("height", "10");
           r1.setAttribute("rx", "2");
           r1.setAttribute("fill", "var(--ink-muted)");
           r1.setAttribute("fill-opacity", "0.45");
 
           const r2 = document.createElementNS(svgNS, "rect");
           r2.setAttribute("x", "0");
-          r2.setAttribute("y", "14");
+          r2.setAttribute("y", "16");
           r2.setAttribute("width", String(afterW));
-          r2.setAttribute("height", "9");
+          r2.setAttribute("height", "10");
           r2.setAttribute("rx", "2");
           r2.setAttribute("fill", barColor);
 
@@ -2881,16 +3616,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
               el("td", { className: "num-col mono", textContent: `${d.before} ${d.unit}` }),
               el("td", { className: "num-col mono", textContent: `${d.after} ${d.unit}` }),
               el("td", { className: "num-col mono", textContent: `${sign}${d.delta} ${d.unit}${pctPart}` }),
-              el("td", {}, [el("span", { className: `pill pill-${resTone}`, textContent: resText })])
+              el("td", {}, [el("span", { className: `tag tag-${resTone}`, textContent: resText })])
             ])
           );
         }
       }
 
       function renderAllFromState() {
-        if (state.platform_version) {
-          document.getElementById("os-badge").textContent = `macOS ${state.platform_version}`;
-        }
+        const ver = state.app_version ? `v${state.app_version}` : "";
+        const osPart = state.platform_version ? `macOS ${state.platform_version}` : "macOS";
+        document.getElementById("os-badge").textContent = ver ? `${ver} · ${osPart}` : osPart;
         renderSnapshotBanner();
         renderOverviewSysctls();
         renderServices();
@@ -2898,6 +3633,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         renderSysctlEditor();
         renderPersistence();
         renderBenchmarkState();
+        renderBdpAdvisor();
       }
 
       // --- Wire Event Listeners ---
@@ -2906,15 +3642,19 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           btn.addEventListener("click", () => switchView(btn.dataset.view));
         }
 
+        document.getElementById("jump-tuning-btn").addEventListener("click", () => switchView("tuning"));
+
         document.getElementById("notice-dismiss-btn").addEventListener("click", () => {
           document.getElementById("notice-bar").hidden = true;
         });
 
         document.getElementById("top-probe-btn").addEventListener("click", () => runPathProbe(false));
         document.getElementById("top-run-all-btn").addEventListener("click", runAllChecks);
+        document.getElementById("cancel-diag-btn").addEventListener("click", cancelActiveDiagnostics);
+        document.getElementById("cancel-bench-btn").addEventListener("click", cancelActiveDiagnostics);
 
         document.getElementById("refresh-sysctls-btn").addEventListener("click", async () => {
-          const res = await api("/api/state");
+          const res = await api("/api/state?fresh=1");
           if (res.ok && res.state) {
             Object.assign(state, res.state);
             renderAllFromState();
@@ -2926,6 +3666,12 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           btn.addEventListener("click", () => runSingleCheck(btn.dataset.check));
         }
 
+        document.getElementById("filter-issues-btn").addEventListener("click", (e) => {
+          filterIssuesOnly = !filterIssuesOnly;
+          e.currentTarget.setAttribute("aria-pressed", String(filterIssuesOnly));
+          applyIssueFilter();
+        });
+
         document.getElementById("expand-all-raw-btn").addEventListener("click", () => {
           const disclosures = [...document.querySelectorAll("#diag-results details.raw-disclosure")];
           const target = !allRawExpanded;
@@ -2934,11 +3680,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           syncExpandAllButtonState();
         });
 
+        document.getElementById("export-report-btn").addEventListener("click", exportMarkdownReport);
+
         document.getElementById("clear-diag-btn").addEventListener("click", () => {
           if (diagBusy) return;
+          collectedReports = [];
+          renderSynthesisBanner(null);
+          document.getElementById("export-report-btn").disabled = true;
           const container = document.getElementById("diag-results");
           container.replaceChildren(
-            el("div", { className: "empty-state", textContent: "Diagnostic results cleared. Select a check above or press Run all checks (⌘R)." })
+            el("div", { className: "empty-state", textContent: "Diagnostic results cleared — select a check above or press Run all checks (⌘R)" })
           );
           syncExpandAllButtonState();
         });
@@ -2946,7 +3697,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         // Quick Fixes events
         document.getElementById("service-select").addEventListener("change", updateSelectedServiceSummary);
         document.getElementById("refresh-services-btn").addEventListener("click", async () => {
-          const res = await api("/api/state");
+          const res = await api("/api/state?fresh=1");
           if (res.ok && res.state) {
             Object.assign(state, res.state);
             renderServices();
@@ -3006,9 +3757,14 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           btn.addEventListener("click", () => applyMtu(Number(btn.dataset.mtuPreset), btn));
         }
 
-        document.getElementById("apply-custom-mtu-btn").addEventListener("click", (e) => {
-          const mtu = Number(document.getElementById("custom-mtu-input").value.trim());
-          applyMtu(mtu, e.currentTarget);
+        document.getElementById("custom-mtu-form").addEventListener("submit", (e) => {
+          e.preventDefault();
+          const inp = document.getElementById("custom-mtu-input");
+          if (!syncFieldValidity(inp, true)) {
+            inp.focus();
+            return;
+          }
+          applyMtu(Number(inp.value.trim()), document.getElementById("apply-custom-mtu-btn"));
         });
 
         document.getElementById("renew-dhcp-btn").addEventListener("click", async (e) => {
@@ -3029,15 +3785,45 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
 
+        // BDP Advisor events
+        document.getElementById("bdp-bw-input").addEventListener("input", renderBdpAdvisor);
+        document.getElementById("bdp-rtt-input").addEventListener("input", renderBdpAdvisor);
+        document.getElementById("stage-bdp-btn").addEventListener("click", () => {
+          if (!latestBdpRecommended) return;
+          for (const [k, v] of Object.entries(latestBdpRecommended)) {
+            const inp = document.querySelector(`#sysctl-editor-list input[data-key="${k}"]`);
+            if (inp) {
+              inp.value = String(v);
+              syncFieldValidity(inp);
+            }
+          }
+          updateSysctlDirtyState();
+          document.getElementById("sysctl-form").scrollIntoView({ behavior: "smooth", block: "nearest" });
+          announce("Staged BDP recommended socket buffer values in the parameter editor.");
+        });
+
         // Kernel Tuning manual editor
         document.getElementById("reset-sysctl-edits-btn").addEventListener("click", () => {
           renderSysctlEditor();
         });
 
-        document.getElementById("apply-sysctl-edits-btn").addEventListener("click", async (e) => {
-          const btn = e.currentTarget;
+        document.getElementById("sysctl-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const inputs = [...document.querySelectorAll("#sysctl-editor-list input[data-key]")];
+          let firstInvalid = null;
+          for (const inp of inputs) {
+            if (inp.value.trim() !== "" && !syncFieldValidity(inp, true) && !firstInvalid) {
+              firstInvalid = inp;
+            }
+          }
+          if (firstInvalid) {
+            firstInvalid.focus();
+            return;
+          }
+
           const values = getDirtySysctlValues();
           if (!Object.keys(values).length) return;
+          const btn = document.getElementById("apply-sysctl-edits-btn");
           btn.disabled = true;
           try {
             const res = await api("/api/sysctls", "POST", { values });
@@ -3093,46 +3879,69 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById("capture-baseline-btn").addEventListener("click", async (e) => {
           const btn = e.currentTarget;
           const prog = document.getElementById("benchmark-progress");
+          diagAbortController = new AbortController();
+          diagBusy = true;
           btn.disabled = true;
           prog.hidden = false;
-          document.getElementById("benchmark-progress-label").textContent = "Capturing baseline across DNS, ping, and networkQuality (~25s)...";
+          document.getElementById("benchmark-progress-label").textContent = "Capturing baseline across DNS, ping, and networkQuality (~25s)";
           try {
-            const res = await api("/api/benchmark/baseline", "POST", {});
-            if (res.ok) {
+            const res = await api("/api/benchmark/baseline", "POST", {}, diagAbortController.signal);
+            if (res.ok && res.report?.title !== "Baseline Cancelled") {
               if (res.state) Object.assign(state, res.state);
               renderBenchmarkState();
-              showNotice("Baseline benchmark captured. Apply your fixes or tuning profile, then run comparison.", "ok");
-            } else {
+              showNotice("Baseline benchmark captured and saved to disk.", "ok");
+            } else if (!res.ok) {
               showNotice(res.error || "Baseline capture failed.", "error");
             }
+          } catch (err) {
+            if (err.name !== "AbortError") showNotice(err.message, "error");
           } finally {
             prog.hidden = true;
             btn.disabled = false;
+            diagBusy = false;
+            diagAbortController = null;
+          }
+        });
+
+        document.getElementById("clear-baseline-btn").addEventListener("click", async () => {
+          const res = await api("/api/benchmark/clear", "POST", {});
+          if (res.ok) {
+            if (res.state) Object.assign(state, res.state);
+            document.getElementById("comparison-card").hidden = true;
+            renderBenchmarkState();
+            announce("Cleared saved benchmark baseline.");
           }
         });
 
         document.getElementById("run-compare-btn").addEventListener("click", async (e) => {
           const btn = e.currentTarget;
           const prog = document.getElementById("benchmark-progress");
+          diagAbortController = new AbortController();
+          diagBusy = true;
           btn.disabled = true;
           prog.hidden = false;
-          document.getElementById("benchmark-progress-label").textContent = "Measuring post-change throughput and responsiveness (~25s)...";
+          document.getElementById("benchmark-progress-label").textContent = "Measuring post-change throughput and responsiveness (~25s)";
           try {
-            const res = await api("/api/benchmark/compare", "POST", {});
+            const res = await api("/api/benchmark/compare", "POST", {}, diagAbortController.signal);
             if (res.ok && res.report) {
               renderComparisonReport(res.report);
               announce(res.report.summary);
-            } else {
+            } else if (res.error && !res.error.includes("cancelled")) {
               showNotice(res.error || "Comparison run failed.", "error");
             }
+          } catch (err) {
+            if (err.name !== "AbortError") showNotice(err.message, "error");
           } finally {
             prog.hidden = true;
             btn.disabled = false;
+            diagBusy = false;
+            diagAbortController = null;
           }
         });
 
         // Keyboard shortcuts: Cmd+1..5 for views, Cmd+R for Run All Checks, Cmd+P for Probe Path
         document.addEventListener("keydown", (e) => {
+          if (e.isComposing) return;
           if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
           const map = { "1": "overview", "2": "diagnostics", "3": "fixes", "4": "tuning", "5": "benchmark" };
           if (map[e.key]) {
@@ -3150,7 +3959,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       async function applyMtu(mtu, btn) {
         if (!Number.isInteger(mtu) || mtu < 576 || mtu > 9000) {
-          showNotice("MTU must be an integer between 576 and 9000 bytes.", "error");
+          showNotice("MTU must be an integer between 576 and 9,000 bytes.", "error");
           return;
         }
         const service = document.getElementById("service-select").value;
@@ -3170,8 +3979,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      // Initialize UI immediately from embedded initial state (zero extra round-trip)
       initTheme();
+      initFormValidation();
       initRestoreDialog();
       initLiveMonitor();
       bindEvents();

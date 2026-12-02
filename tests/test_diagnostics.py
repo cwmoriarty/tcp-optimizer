@@ -13,6 +13,7 @@ sys.path.insert(0, str(project_root))
 
 from diagnostics import (
     DiagnosticReport,
+    calculate_bdp_recommendation,
     clean_cli_output,
     compare_benchmarks,
     extract_benchmark_metrics,
@@ -28,6 +29,7 @@ from diagnostics import (
     parse_service_order_output,
     parse_tcp_stats_output,
     parse_wifi_output,
+    synthesize_diagnostics,
 )
 
 
@@ -820,6 +822,101 @@ en8: flags=8863<UP> mtu 1500
         )
         self.assertEqual(rep_tcp.actions[0]["id"], "apply_preset")
         self.assertEqual(rep_tcp.actions[0]["preset"], "Balanced Gigabit")
+
+    # ------------------------------------------------------------------ #
+    # v2.1.0 Audit Tests: IPv6 ping6, BDP Advisor & Root-Cause Synthesis
+    # ------------------------------------------------------------------ #
+    def test_ping6_hyphenated_std_dev_parsing(self):
+        gw_ping6 = """
+--- fe80::1%en0 ping6 statistics ---
+5 packets transmitted, 5 packets received, 0.0% packet loss
+round-trip min/avg/max/std-dev = 1.120/2.450/4.800/0.950 ms
+        """
+        inet_ping = """
+--- 1.1.1.1 ping statistics ---
+5 packets transmitted, 5 packets received, 0.0% packet loss
+round-trip min/avg/max/stddev = 9.500/11.200/14.000/1.300 ms
+        """
+        rep = parse_ping_output("fe80::1", "en0", True, gw_ping6, "", True, inet_ping, "")
+        self.assertEqual(rep.status, "OK")
+        gw_stats = rep.meta.get("gw_stats") or {}
+        self.assertAlmostEqual(gw_stats.get("avg"), 2.45)
+        self.assertAlmostEqual(gw_stats.get("stddev"), 0.95)
+        findings_dict = dict(rep.findings)
+        self.assertIn("avg 2.5 ms", findings_dict.get("Gateway Ping", ""))
+        self.assertIn("jitter/stddev 0.9 ms", findings_dict.get("Gateway Ping", ""))
+
+        bench = extract_benchmark_metrics(gw_ping_ok=True, gw_ping_out=gw_ping6)
+        self.assertAlmostEqual(bench.get("gw_avg_ms"), 2.45)
+        self.assertAlmostEqual(bench.get("gw_jitter_ms"), 0.95)
+
+    def test_calculate_bdp_recommendation_tiers(self):
+        low = calculate_bdp_recommendation(100, 15)
+        self.assertEqual(low["bdp_bytes"], 187500)
+        self.assertEqual(low["recommended"]["net.inet.tcp.autorcvbufmax"], 4194304)
+        self.assertEqual(low["recommended"]["kern.ipc.maxsockbuf"], 8388608)
+        self.assertGreaterEqual(65535 << low["recommended"]["net.inet.tcp.win_scale_factor"], 4194304)
+
+        gig = calculate_bdp_recommendation(1000, 30)
+        self.assertEqual(gig["bdp_bytes"], 3750000)
+        self.assertEqual(gig["recommended"]["net.inet.tcp.autorcvbufmax"], 8388608)
+        self.assertEqual(gig["recommended"]["kern.ipc.maxsockbuf"], 16777216)
+        self.assertEqual(gig["recommended"]["net.inet.tcp.sendspace"], 262144)
+
+        multigig = calculate_bdp_recommendation(2500, 40)
+        self.assertEqual(multigig["bdp_bytes"], 12500000)
+        self.assertEqual(multigig["recommended"]["net.inet.tcp.autorcvbufmax"], 16777216)
+        self.assertEqual(multigig["recommended"]["kern.ipc.maxsockbuf"], 33554432)
+        self.assertEqual(multigig["recommended"]["net.inet.tcp.sendspace"], 524288)
+        self.assertEqual(multigig["recommended"]["net.inet.udp.recvspace"], 4194304)
+
+    def test_synthesize_diagnostics_wired_wifi_suppression_and_osi_priority(self):
+        # 1. Docked/Desktop Mac on healthy Ethernet with Wi-Fi disconnected -> OK (no false warning)
+        wired_reports = [
+            {
+                "title": "Gateway + Internet Ping",
+                "status": "OK",
+                "summary": "Local gateway and upstream internet reachability are healthy.",
+                "issues": [],
+                "actions": [],
+                "meta": {"inet_stats": {"avg": 11.4}},
+            },
+            {
+                "title": "Wi-Fi Link Info",
+                "status": "WARNING",
+                "summary": "Wi-Fi is not connected to any network.",
+                "issues": [{"severity": "WARNING", "description": "Wi-Fi is not connected."}],
+                "actions": [],
+                "meta": {},
+            },
+        ]
+        syn_ok = synthesize_diagnostics(wired_reports)
+        self.assertEqual(syn_ok["status"], "OK")
+        self.assertEqual(syn_ok["counts"]["warning"], 0)
+        self.assertAlmostEqual(syn_ok["measured_rtt_ms"], 11.4)
+
+        # 2. Physical link bottleneck prioritized ahead of downstream TCP stack warning + deduplicated actions
+        layered_reports = [
+            {
+                "title": "TCP Stack + Interface Stats",
+                "status": "WARNING",
+                "summary": "Window scaling warning.",
+                "issues": [{"severity": "WARNING", "description": "TCP window scaling is disabled."}],
+                "actions": [{"id": "apply_preset", "label": "Fix action"}],
+            },
+            {
+                "title": "Interfaces + MTU",
+                "status": "WARNING",
+                "summary": "Fast Ethernet cap.",
+                "issues": [{"severity": "WARNING", "description": "100baseTX link caps speed at 94 Mbps. Check Ethernet cable."}],
+                "actions": [{"id": "renew_dhcp", "label": "Fix action"}],
+            },
+        ]
+        syn_warn = synthesize_diagnostics(layered_reports)
+        self.assertEqual(syn_warn["status"], "WARNING")
+        self.assertIn("Interfaces + MTU", syn_warn["headline"])
+        self.assertIn("100baseTX", syn_warn["headline"])
+        self.assertEqual(len(syn_warn["actions"]), 1)
 
 
 if __name__ == "__main__":

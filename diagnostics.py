@@ -1168,7 +1168,7 @@ def _parse_single_ping(out):
         loss = float(m_pkt.group(3))
 
     m_rtt = re.search(
-        r"round-trip min/avg/max/stddev\s*=\s*([\d\.]+)/([\d\.]+)/([\d\.]+)/([\d\.]+)\s*ms",
+        r"round-trip min/avg/max/std-?dev\s*=\s*([\d\.]+)/([\d\.]+)/([\d\.]+)/([\d\.]+)\s*ms",
         out,
     )
     if m_rtt:
@@ -1248,7 +1248,7 @@ def parse_ping_output(
         elif not gw_ok:
             issues.append(("WARNING", f"Gateway {gw_ip} did not respond to ping ({gw_err or 'timeout'})."))
     else:
-        issues.append(("ERROR", "No default IPv4 gateway found in routing table."))
+        issues.append(("ERROR", "No default gateway found in routing table."))
         recommendations.append("Verify Wi-Fi or Ethernet connection and DHCP lease in Network Settings.")
 
     inet_stats = _parse_single_ping(inet_out)
@@ -1955,4 +1955,183 @@ def compare_benchmarks(before, after, before_label="Baseline", after_label="Afte
             "regressions": regressions,
         },
     )
+
+
+def calculate_bdp_recommendation(bandwidth_mbps, rtt_ms):
+    """
+    Compute Bandwidth-Delay Product (BDP) and recommended macOS TCP/UDP socket
+    buffer parameters for a link of `bandwidth_mbps` and `rtt_ms`.
+    """
+    bw = max(1.0, min(100000.0, float(bandwidth_mbps)))
+    rtt = max(0.5, min(2000.0, float(rtt_ms)))
+
+    # BDP in bytes = (Mbps * 1e6 / 8) * (ms / 1000) = Mbps * ms * 125
+    bdp_bytes = int(round(bw * rtt * 125.0))
+
+    # Target auto-tuning ceiling >= 2x BDP to absorb Wi-Fi aggregation & jitter,
+    # rounded to clean power-of-two tiers within [4 MB, 16 MB].
+    target_window = max(4194304, bdp_bytes * 2)
+    if target_window <= 4194304:
+        auto_max = 4194304
+    elif target_window <= 8388608:
+        auto_max = 8388608
+    else:
+        auto_max = 16777216
+
+    # XNU sbreserve scales SB_MAX by ~256/288; 2x headroom prevents silent clipping.
+    maxsockbuf = min(33554432, max(8388608, auto_max * 2))
+
+    # Smallest RFC 1323 shift w in [3, 8] such that 65535 * 2^w >= auto_max
+    win_scale = 3
+    while win_scale < 8 and (65535 << win_scale) < auto_max:
+        win_scale += 1
+
+    if bw <= 250:
+        init_buf = 131072
+        udp_recv = 786896
+    elif bw <= 1000:
+        init_buf = 262144
+        udp_recv = 2097152
+    else:
+        init_buf = 524288
+        udp_recv = 4194304
+
+    bdp_kb = bdp_bytes / 1024.0
+    bdp_disp = f"{bdp_bytes / 1048576.0:.2f} MB" if bdp_bytes >= 1048576 else f"{bdp_kb:.0f} KB"
+    auto_mb = auto_max // 1048576
+
+    return {
+        "bandwidth_mbps": round(bw, 1),
+        "rtt_ms": round(rtt, 1),
+        "bdp_bytes": bdp_bytes,
+        "bdp_display": bdp_disp,
+        "recommended": {
+            "kern.ipc.maxsockbuf": maxsockbuf,
+            "net.inet.tcp.autorcvbufmax": auto_max,
+            "net.inet.tcp.autosndbufmax": auto_max,
+            "net.inet.tcp.sendspace": init_buf,
+            "net.inet.tcp.recvspace": init_buf,
+            "net.inet.tcp.win_scale_factor": win_scale,
+            "net.inet.udp.recvspace": udp_recv,
+        },
+        "rationale": (
+            f"A {bw:g} Mbps path at {rtt:g} ms RTT holds {bdp_disp} in flight. "
+            f"Setting auto-buffer ceilings to {auto_mb} MB (scale factor {win_scale}) provides >=2x headroom for burst jitter."
+        ),
+    }
+
+
+def synthesize_diagnostics(report_dicts):
+    """
+    Synthesize a list of `DiagnosticReport.to_dict()` objects into a single
+    prioritized root-cause summary Ordered from physical link -> routing ->
+    MTU/DNS -> router queue -> kernel stack.
+    """
+    if not report_dicts:
+        return None
+
+    by_title = {r.get("title"): r for r in report_dicts if isinstance(r, dict)}
+
+    # Determine if wired Ethernet is active so a disconnected Wi-Fi radio isn't
+    # misreported as a problem on docked Macs or Mac desktops.
+    if_rep = by_title.get("Interfaces + MTU")
+    wifi_rep = by_title.get("Wi-Fi Link Info")
+    ping_rep = by_title.get("Gateway + Internet Ping")
+    wired_active = False
+    if ping_rep and ping_rep.get("status") == "OK" and wifi_rep:
+        wifi_summary = (wifi_rep.get("summary") or "").lower()
+        if "not connected" in wifi_summary or "off" in wifi_summary or "disconnected" in wifi_summary:
+            wired_active = True
+
+    counts = {"ok": 0, "warning": 0, "error": 0, "info": 0}
+    for r in report_dicts:
+        st = (r.get("status") or "INFO").lower()
+        if wired_active and r.get("title") == "Wi-Fi Link Info" and st == "warning":
+            st = "info"
+        counts[st if st in counts else "info"] += 1
+
+    priority_titles = [
+        "Interfaces + MTU",
+        "Service Order + Proxies",
+        "Wi-Fi Link Info",
+        "Gateway + Internet Ping",
+        "Path MTU Discovery",
+        "DNS Lookup",
+        "Network Quality Test",
+        "TCP Stack + Interface Stats",
+    ]
+
+    ordered = []
+    seen = set()
+    for t in priority_titles:
+        if t in by_title:
+            ordered.append(by_title[t])
+            seen.add(t)
+    for r in report_dicts:
+        if r.get("title") not in seen:
+            ordered.append(r)
+
+    primary_issue = None
+    primary_title = None
+    primary_severity = None
+
+    for target_sev in ("ERROR", "WARNING"):
+        for r in ordered:
+            if wired_active and r.get("title") == "Wi-Fi Link Info":
+                continue
+            for iss in r.get("issues") or []:
+                if iss.get("severity") == target_sev:
+                    primary_issue = iss.get("description")
+                    primary_title = r.get("title")
+                    primary_severity = target_sev
+                    break
+            if primary_issue:
+                break
+        if primary_issue:
+            break
+
+    actions = []
+    seen_action_labels = set()
+    for r in ordered:
+        if wired_active and r.get("title") == "Wi-Fi Link Info":
+            continue
+        for act in r.get("actions") or []:
+            lbl = act.get("label")
+            if lbl and lbl not in seen_action_labels:
+                seen_action_labels.add(lbl)
+                actions.append(act)
+
+    nq_meta = (by_title.get("Network Quality Test") or {}).get("meta") or {}
+    ping_meta = (by_title.get("Gateway + Internet Ping") or {}).get("meta") or {}
+    measured_bw = nq_meta.get("downlink_mbps")
+    measured_rtt = nq_meta.get("idle_ms") or ((ping_meta.get("inet_stats") or {}).get("avg"))
+
+    if primary_issue:
+        short_issue = primary_issue.split(". ", 1)[0].rstrip(".")
+        status = primary_severity
+        headline = f"Primary bottleneck in {primary_title}: {short_issue}"
+        detail = primary_issue
+    else:
+        status = "OK"
+        perf_bits = []
+        if measured_bw:
+            perf_bits.append(f"{measured_bw:.0f} Mbps downlink")
+        if nq_meta.get("resp_rating"):
+            perf_bits.append(f"{nq_meta['resp_rating'].lower()} responsiveness")
+        if measured_rtt:
+            perf_bits.append(f"{measured_rtt:.1f} ms base RTT")
+        perf_suffix = f" ({', '.join(perf_bits)})" if perf_bits else ""
+        headline = f"No misconfigurations or physical bottlenecks detected across {len(report_dicts)} check{'s' if len(report_dicts) != 1 else ''}{perf_suffix}"
+        detail = "Link negotiation, routing order, MTU, DNS lookup, and ICMP reachability are healthy."
+
+    return {
+        "status": status,
+        "headline": headline,
+        "detail": detail,
+        "counts": counts,
+        "actions": actions[:4],
+        "measured_downlink_mbps": measured_bw,
+        "measured_rtt_ms": measured_rtt,
+    }
+
 
