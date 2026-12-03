@@ -6,12 +6,12 @@ Modern macOS auto-tunes TCP send and receive socket windows for most connections
 
 ## Features
 
-- **Overview** — 4-hop live path strip (`This Mac` → `Local gateway` → `Internet` → `DNS resolver`), optional 2-second ICMP round-trip, jitter, and loss waveform monitor (auto-paused during active benchmarks so background pings never skew throughput readings), and a live table comparing all 12 supported `sysctl` parameters against stock macOS defaults.
-- **Diagnostics** — Runs fast link, interface/MTU, service priority, DNS, gateway/internet ping (IPv4 and IPv6 link-local), Path MTU Discovery (`ping -D`), and `netstat` socket checks concurrently into fixed display slots first, followed by `networkQuality -v` saturation testing. Synthesizes an **Executive Path Diagnosis** root-cause verdict ordered from physical link to kernel stack, supports mid-run cancellation, an **Issues only** filter, inline remediation buttons, collapsible raw CLI output, and Markdown report export.
-- **Quick Fixes** — Switch DNS resolvers (Cloudflare `1.1.1.1`, Google `8.8.8.8`, Quad9 `9.9.9.9`, or DHCP automatic) and flush `mDNSResponder`, align interface MTU with optional `net.inet.tcp.mssdflt` (`MTU - 40`) sync, renew DHCP leases, and reorder wired Ethernet ahead of Wi-Fi. Defaults automatically to the active primary route interface.
-- **Kernel Tuning** — Apply validated profiles (`Balanced Gigabit`, `High-Throughput / Large Downloads`, `Low-Latency / Gaming`, `macOS Default`) with a live diff preview, compute optimal socket buffer ceilings from link speed and RTT with the **Bandwidth-Delay Product (BDP) Advisor**, edit individual `sysctl` keys with bidirectional `kern.ipc.maxsockbuf` ordering and automatic ceiling headroom checks, and install or remove the root-owned boot `LaunchDaemon` (`com.cwmoriarty.tcpoptimizer`) for any profile or current live values.
-- **Benchmark** — Capture a persistent pre-change baseline (`~/.config/tcp-optimizer/baseline.json`) across DNS, ICMP ping/jitter, throughput, and loaded responsiveness, survive reboots when testing boot daemons, and run a paired comparison chart and delta table to confirm whether changes helped.
-- **Rollback History** — Before any privileged `sysctl`, DNS, MTU, or service-order change, current settings are recorded in a bounded 10-entry snapshot history (`~/.config/tcp-optimizer/snapshots.json`, `0600` permissions) so you can revert either the latest change or an earlier baseline.
+- **Overview & Menu Bar Companion** — 4-hop live path strip (`This Mac` → `Local gateway` → `Internet` → `DNS resolver`), optional 2-second ICMP round-trip, jitter, and loss waveform monitor, live `sysctl` comparison table, and a native macOS `NSStatusItem` menu bar item showing real-time RTT and route status.
+- **Diagnostics & Hop-by-Hop Pinpointing** — Runs fast link, interface/MTU, service priority, captive portal, DNS, gateway/internet ping, Path MTU Discovery (`ping -D`), and `netstat` socket checks concurrently into fixed display slots first, followed by `networkQuality -v` saturation testing. Includes an on-demand MTR-style **Route Hops (`traceroute -n`)** table that separates benign transit ICMP rate-limiting from persistent packet loss, plus an **Executive Path Diagnosis** verdict, **Issues only** filtering, and Markdown report export.
+- **Captive Portal Safety & Per-Network Profiles** — Detects hotel, café, and airline captive portals (`captive.apple.com`) before static DNS blocks sign-in pages, offers one-click DHCP DNS bypass, and saves named per-network profiles (`~/.config/tcp-optimizer/network_profiles.json`) matching your active route signature to apply DNS, MTU, and `sysctl` presets in one batch.
+- **Kernel Tuning, BDP & Router SQM Advisors** — Apply validated profiles (`Balanced Gigabit`, `High-Throughput / Large Downloads`, `Low-Latency / Gaming`, `macOS Default`) with a live diff preview, calculate socket buffer ceilings with the **Bandwidth-Delay Product (BDP) Advisor**, compute router **Smart Queue Management (`CAKE` / `FQ-CoDel`)** shaper speeds (~85–90% of measured capacity) to eliminate bufferbloat, edit individual `sysctl` keys with bidirectional `kern.ipc.maxsockbuf` ordering, and manage the boot `LaunchDaemon` (`com.cwmoriarty.tcpoptimizer`).
+- **Benchmark & Persistent History** — Capture pre-change baselines (`~/.config/tcp-optimizer/baseline.json`) and up to 30 timestamped historical runs tagged by network (`~/.config/tcp-optimizer/benchmark_history.json`), select any past run as your comparison baseline, and verify throughput and latency deltas.
+- **Rollback History** — Before any privileged `sysctl`, DNS, MTU, or service-order change, current settings are recorded in a bounded 10-entry snapshot history (`~/.config/tcp-optimizer/snapshots.json`, `0600` permissions) for selective restoration.
 
 ## Requirements
 
@@ -47,13 +47,24 @@ Keyboard shortcuts inside the app:
 - `⌘R`: Run all diagnostic checks
 - `⌘P`: Probe network path
 
-## Optional `.app` Bundle
+## Standalone `.app` & `.dmg` Packaging
 
-To build a standalone Finder `.app` bundle with `py2app`:
+Build a signed native `dist/TCP Optimizer.app` bundle (with `Icon.icns` and embedded menu bar host, zero `pip` or Xcode project dependencies):
 
 ```bash
-pip3 install py2app
-python3 setup.py py2app
+./scripts/build_app.sh
+```
+
+Include a compressed `dist/TCP-Optimizer-2.2.0.dmg` drag-to-Applications disk image:
+
+```bash
+./scripts/build_app.sh --dmg
+```
+
+For Developer ID signing with Hardened Runtime:
+
+```bash
+APP_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build_app.sh --dmg
 ```
 
 ## Security & Safety Notes

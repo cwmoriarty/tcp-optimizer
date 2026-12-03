@@ -18,7 +18,7 @@ OPTIONS = {
         "CFBundleName": "TCP Optimizer",
         "CFBundleDisplayName": "TCP Optimizer",
         "CFBundleIdentifier": "com.cwmoriarty.tcpoptimizer",
-        "CFBundleShortVersionString": "2.1.0",
+        "CFBundleShortVersionString": "2.2.0",
         "NSHumanReadableCopyright": "MIT License",
         "NSLocationUsageDescription": (
             "TCP Optimizer uses Location Services only when macOS requires it "
@@ -34,7 +34,7 @@ OPTIONS = {
 setup(
     app=APP,
     name="TCP Optimizer",
-    version="2.1.0",
+    version="2.2.0",
     py_modules=["diagnostics", "ui"],
     options={"py2app": OPTIONS},
     setup_requires=["py2app"],

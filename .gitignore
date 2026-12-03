@@ -1,5 +1,10 @@
 
 __pycache__/
+build/
+dist/
+.build/
+*.dmg
+*.icns
 *_profile/
 *.bak
 *.bak.*

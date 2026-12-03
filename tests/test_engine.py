@@ -215,24 +215,42 @@ class TestLoopbackServerAndUI(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.baseline_file = Path(self.tmp.name) / "baseline.json"
+        self.profiles_file = Path(self.tmp.name) / "profiles.json"
+        self.history_file = Path(self.tmp.name) / "history.json"
         self.engine = TCPOptimizerEngine(
             snapshot_manager=SnapshotManager(path=Path(self.tmp.name) / "snap.json"),
             baseline_path=self.baseline_file,
+            profiles_path=self.profiles_file,
+            history_path=self.history_file,
         )
+        self.engine.get_current_network_signature = lambda services=None: {
+            "service": "Wi-Fi",
+            "interface": "en0",
+            "gateway_ip": "10.0.0.1",
+            "gateway_hw": "aa:bb:cc:dd:ee:ff",
+            "fingerprint": "Wi-Fi|en0|aa:bb:cc:dd:ee:ff",
+            "label": "Wi-Fi · 10.0.0.1 (en0)",
+            "matched_profile": None,
+            "matched_profile_id": None,
+        }
         # Stub out live OS subprocess calls on the engine so tests run fast on macOS & Linux CI
         self.engine.get_full_state = lambda force_refresh=False: {
-            "app_version": "2.1.0",
+            "app_version": "2.2.0",
             "is_macos": True,
             "platform_version": "15.0",
             "tcp_keys": tcp_optimizer.TCP_KEYS,
             "presets": tcp_optimizer.PRESETS,
             "macos_defaults": tcp_optimizer.MACOS_DEFAULTS,
             "sysctls": {k: str(v) for k, v in tcp_optimizer.MACOS_DEFAULTS.items()},
-            "services": [{"name": "Wi-Fi", "device": "en0", "enabled": True, "active": True, "primary": True, "port": "Wi-Fi", "dns": "1.1.1.1", "mtu": "1500 bytes"}],
+            "services": [{"name": "Wi-Fi", "device": "en0", "enabled": True, "active": True, "primary": True, "port": "Wi-Fi", "dns": "1.1.1.1", "dns_raw_list": ["1.1.1.1"], "mtu": "1500 bytes", "mtu_int": 1500}],
+            "network": self.engine.get_current_network_signature(),
+            "network_profiles": self.engine.profiles.list_profiles(),
             "persistence": {"installed": False, "legacy": False, "profile": None, "path": "", "detail": ""},
             "snapshot": None,
             "baseline_findings": [],
             "baseline_timestamp": self.engine.baseline_data.get("timestamp") if self.engine.baseline_data else None,
+            "baseline_network": self.engine.baseline_data.get("network") if self.engine.baseline_data else None,
+            "benchmark_history": self.engine.bench_history.list_entries(),
         }
         self.server, self.token = create_http_server(self.engine, host="127.0.0.1", port=0, session_token="test-secret-token")
         self.port = self.server.server_address[1]
@@ -261,9 +279,10 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         self.assertIn('<dialog id="restore-dialog" closedby="any"', html_doc)
         self.assertNotIn('role="dialog"', html_doc)
         self.assertNotIn("aria-modal", html_doc)
-        # Semantic <search>, table <caption>, skip link to #view-title, and :user-invalid validation
+        # Semantic <search>, accessible scrollable table regions, skip link to #view-title, and :user-invalid validation
         self.assertIn("<search", html_doc)
-        self.assertIn('<caption class="visually-hidden">', html_doc)
+        self.assertIn('role="region" aria-labelledby="overview-sysctl-caption"', html_doc)
+        self.assertIn('id="overview-sysctl-caption" class="visually-hidden">', html_doc)
         self.assertIn('href="#view-title"', html_doc)
         self.assertIn(":user-invalid", html_doc)
         # Single h1 inside <main>
@@ -302,7 +321,7 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         with urlopen(req_ok, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(data["ok"])
-            self.assertEqual(data["state"]["app_version"], "2.1.0")
+            self.assertEqual(data["state"]["app_version"], "2.2.0")
 
     def test_api_bdp_cancel_and_persistent_baseline_lifecycle(self):
         headers = {
@@ -361,6 +380,116 @@ class TestLoopbackServerAndUI(unittest.TestCase):
             clear_res = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(clear_res["ok"])
         self.assertFalse(self.baseline_file.exists())
+
+    def test_network_profiles_save_batch_apply_and_delete(self):
+        headers = {
+            "X-Session-Token": self.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        fake_services = [{"name": "Wi-Fi", "device": "en0", "primary": True, "active": True, "dns_raw_list": ["Empty"], "mtu_int": 1500}]
+        with mock.patch.object(self.engine, "list_services_with_details", return_value=fake_services), \
+             mock.patch.object(tcp_optimizer, "read_all_tcp_sysctls", return_value={k: str(v) for k, v in MACOS_DEFAULTS.items()}):
+            req_save = Request(
+                f"{self.base_url}/api/profiles/save",
+                data=json.dumps({
+                    "name": "Home Fiber",
+                    "service": "Wi-Fi",
+                    "preset": "Balanced Gigabit",
+                    "dns_mode": "preset",
+                    "dns_servers": ["1.1.1.1", "1.0.0.1"],
+                    "mtu": 1500,
+                    "bind_current": True,
+                }).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urlopen(req_save, timeout=5) as resp:
+                saved = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(saved["ok"])
+                prof_id = saved["profile"]["id"]
+
+            self.assertEqual(stat.S_IMODE(os.stat(self.profiles_file).st_mode), 0o600)
+
+            with mock.patch.object(tcp_optimizer, "run_privileged", return_value=(True, "", "")) as mock_priv:
+                req_apply = Request(
+                    f"{self.base_url}/api/profiles/apply",
+                    data=json.dumps({"id": prof_id}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urlopen(req_apply, timeout=5) as resp:
+                    applied = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(applied["ok"])
+                mock_priv.assert_called_once()
+                shell_cmd = mock_priv.call_args[0][0]
+                self.assertIn("kern.ipc.maxsockbuf=16777216", shell_cmd)
+                self.assertIn("networksetup -setdnsservers Wi-Fi 1.1.1.1 1.0.0.1", shell_cmd)
+                self.assertIn("networksetup -setMTU Wi-Fi 1500", shell_cmd)
+
+            req_del = Request(
+                f"{self.base_url}/api/profiles/delete",
+                data=json.dumps({"id": prof_id}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urlopen(req_del, timeout=5) as resp:
+                deleted = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(deleted["ok"])
+            self.assertFalse(self.profiles_file.exists())
+
+    def test_benchmark_history_sqm_and_menu_status_endpoints(self):
+        headers = {
+            "X-Session-Token": self.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        # 1. Capture two baselines and select the first from history
+        with mock.patch.object(self.engine, "collect_benchmark_suite", side_effect=[
+            {"downlink_mbps": 310.0, "uplink_mbps": 25.0, "dns_ms": 14.0},
+            {"downlink_mbps": 580.0, "uplink_mbps": 45.0, "dns_ms": 9.0},
+        ]):
+            self.engine.capture_baseline()
+            time_entries_1 = self.engine.bench_history.list_entries()
+            first_id = time_entries_1[0]["id"]
+            self.engine.capture_baseline()
+
+        entries = self.engine.bench_history.list_entries()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(self.engine.baseline_benchmark["downlink_mbps"], 580.0)
+
+        req_sel = Request(
+            f"{self.base_url}/api/benchmark/select-baseline",
+            data=json.dumps({"id": first_id}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(req_sel, timeout=5) as resp:
+            sel_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(sel_res["ok"])
+        self.assertEqual(self.engine.baseline_benchmark["downlink_mbps"], 310.0)
+
+        # 2. POST /api/sqm
+        req_sqm = Request(
+            f"{self.base_url}/api/sqm",
+            data=json.dumps({"downlink_mbps": 400, "uplink_mbps": 40, "link_type": "docsis"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(req_sqm, timeout=5) as resp:
+            sqm_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(sqm_res["ok"])
+            self.assertEqual(sqm_res["sqm"]["download_shaper_mbps"], 360.0)
+            self.assertEqual(sqm_res["sqm"]["cake_keyword"], "docsis")
+
+        # 3. GET /api/menu-status
+        with mock.patch.object(self.engine, "pulse", return_value={"gw_ms": 2.4, "inet_ms": 8.2}):
+            req_menu = Request(f"{self.base_url}/api/menu-status", headers=headers)
+            with urlopen(req_menu, timeout=5) as resp:
+                menu_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(menu_res["ok"])
+                self.assertEqual(menu_res["status"], "OK")
+                self.assertEqual(menu_res["badge"], "8 ms")
 
     def test_render_app_html_escapes_script_breakout_sequences(self):
         rendered = render_app_html('tok"en', {"evil": "</script><script>alert(1)</script>"})

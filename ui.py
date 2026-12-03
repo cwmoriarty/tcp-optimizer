@@ -26,18 +26,43 @@ MACOS_HOST_SWIFT = r"""
 import Cocoa
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
+struct MenuStatusPayload: Decodable {
+    let ok: Bool?
+    let status: String?
+    let badge: String?
+    let headline: String?
+    let network_label: String?
+    let matched_profile: String?
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate {
     var window: NSWindow!
     var webView: WKWebView!
-    let targetURL: URL
+    var statusItem: NSStatusItem!
+    var headlineMenuItem: NSMenuItem!
+    var networkMenuItem: NSMenuItem!
+    var keepInMenuBarItem: NSMenuItem!
+    var pollTimer: Timer?
+    var backendProcess: Process?
 
-    init(url: URL) {
+    let targetURL: URL
+    let sessionToken: String
+    var keepInMenuBar: Bool
+
+    init(url: URL, token: String, defaultKeepInMenuBar: Bool) {
         self.targetURL = url
+        self.sessionToken = token
+        if UserDefaults.standard.object(forKey: "KeepInMenuBar") != nil {
+            self.keepInMenuBar = UserDefaults.standard.bool(forKey: "KeepInMenuBar")
+        } else {
+            self.keepInMenuBar = defaultKeepInMenuBar
+        }
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
+        setupStatusBarItem()
 
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
@@ -51,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         )
         window.title = "TCP Optimizer"
         window.minSize = NSSize(width: 920, height: 600)
+        window.delegate = self
         window.setFrameAutosaveName("TCPOptimizerMainWindow")
         if !window.setFrameUsingName("TCPOptimizerMainWindow") {
             window.center()
@@ -68,14 +94,133 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         NSApp.activate(ignoringOtherApps: true)
 
         webView.load(URLRequest(url: targetURL))
+        pollMenuStatus()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: true) { [weak self] _ in
+            self?.pollMenuStatus()
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if keepInMenuBar {
+            window.orderOut(nil)
+            return false
+        }
+        return true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow(nil)
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        return true
+        return !keepInMenuBar
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pollTimer?.invalidate()
+        if let proc = backendProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    @objc func showMainWindow(_ sender: Any?) {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func runDiagnosticsFromMenu(_ sender: Any?) {
+        showMainWindow(nil)
+        webView.evaluateJavaScript("window.__tcpRunAllChecks && window.__tcpRunAllChecks();", completionHandler: nil)
+    }
+
+    @objc func refreshMenuStatus(_ sender: Any?) {
+        pollMenuStatus()
+    }
+
+    @objc func toggleKeepInMenuBar(_ sender: Any?) {
+        keepInMenuBar.toggle()
+        UserDefaults.standard.set(keepInMenuBar, forKey: "KeepInMenuBar")
+        keepInMenuBarItem.state = keepInMenuBar ? .on : .off
     }
 
     @objc func reloadPage(_ sender: Any?) {
         webView.reload()
+    }
+
+    private func pollMenuStatus() {
+        guard !sessionToken.isEmpty,
+              let statusURL = URL(string: "/api/menu-status", relativeTo: targetURL) else {
+            return
+        }
+        var req = URLRequest(url: statusURL, timeoutInterval: 4.0)
+        req.setValue(sessionToken, forHTTPHeaderField: "X-Session-Token")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self,
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let decoded = try? JSONDecoder().decode(MenuStatusPayload.self, from: data) else {
+                return
+            }
+            DispatchQueue.main.async {
+                if let button = self.statusItem.button {
+                    let badgeText = decoded.badge ?? ""
+                    button.title = badgeText.isEmpty ? "" : " \(badgeText)"
+                }
+                self.headlineMenuItem.title = decoded.headline ?? "TCP Optimizer"
+                if let net = decoded.network_label, !net.isEmpty {
+                    if let prof = decoded.matched_profile, !prof.isEmpty {
+                        self.networkMenuItem.title = "\(net) · \(prof)"
+                    } else {
+                        self.networkMenuItem.title = net
+                    }
+                }
+            }
+        }.resume()
+    }
+
+    private func setupStatusBarItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            if let img = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "TCP Optimizer") {
+                img.isTemplate = true
+                button.image = img
+                button.imagePosition = .imageLeading
+            } else {
+                button.title = "TCP"
+            }
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        }
+
+        let menu = NSMenu()
+        headlineMenuItem = NSMenuItem(title: "TCP Optimizer", action: nil, keyEquivalent: "")
+        headlineMenuItem.isEnabled = false
+        menu.addItem(headlineMenuItem)
+
+        networkMenuItem = NSMenuItem(title: "Checking active route…", action: nil, keyEquivalent: "")
+        networkMenuItem.isEnabled = false
+        menu.addItem(networkMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "Open TCP Optimizer", action: #selector(showMainWindow(_:)), keyEquivalent: "o")
+        menu.addItem(withTitle: "Run All Diagnostic Checks", action: #selector(runDiagnosticsFromMenu(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Refresh Menu Status", action: #selector(refreshMenuStatus(_:)), keyEquivalent: "")
+
+        menu.addItem(NSMenuItem.separator())
+        keepInMenuBarItem = NSMenuItem(
+            title: "Keep in Menu Bar When Window Closes",
+            action: #selector(toggleKeepInMenuBar(_:)),
+            keyEquivalent: ""
+        )
+        keepInMenuBarItem.state = keepInMenuBar ? .on : .off
+        menu.addItem(keepInMenuBarItem)
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "Quit TCP Optimizer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
     }
 
     private func setupMainMenu() {
@@ -142,14 +287,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate {
     }
 }
 
-guard CommandLine.arguments.count > 1, let url = URL(string: CommandLine.arguments[1]) else {
-    fputs("Usage: TCPOptimizerHost <url>\n", stderr)
+func startEmbeddedPythonBackend() -> (URL, String, Process)? {
+    guard let resURL = Bundle.main.resourceURL else { return nil }
+    let scriptURL = resURL.appendingPathComponent("app/tcp_optimizer.py")
+    guard FileManager.default.fileExists(atPath: scriptURL.path) else { return nil }
+
+    let token = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    let proc = Process()
+    let pyCandidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+    let chosenPy = pyCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) ?? "/usr/bin/python3"
+    proc.executableURL = URL(fileURLWithPath: chosenPy)
+    proc.arguments = [scriptURL.path, "--no-open"]
+
+    var env = ProcessInfo.processInfo.environment
+    env["TCP_OPTIMIZER_TOKEN"] = token
+    env["PYTHONUNBUFFERED"] = "1"
+    proc.environment = env
+
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = FileHandle.nullDevice
+
+    do {
+        try proc.run()
+    } catch {
+        return nil
+    }
+
+    let handle = pipe.fileHandleForReading
+    var accumulated = ""
+    let deadline = Date().addingTimeInterval(8.0)
+    while Date() < deadline {
+        let chunk = handle.availableData
+        if chunk.isEmpty {
+            Thread.sleep(forTimeInterval: 0.05)
+            continue
+        }
+        if let text = String(data: chunk, encoding: .utf8) {
+            accumulated += text
+            if let range = accumulated.range(of: #"http://127\.0\.0\.1:\d+/"#, options: .regularExpression),
+               let url = URL(string: String(accumulated[range])) {
+                return (url, token, proc)
+            }
+        }
+    }
+    proc.terminate()
+    return nil
+}
+
+let isAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+var resolvedURL: URL?
+var resolvedToken = ProcessInfo.processInfo.environment["TCP_OPTIMIZER_TOKEN"] ?? ""
+var managedProc: Process?
+
+let cliArgs = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-psn_") }
+if let firstArg = cliArgs.first, let explicitURL = URL(string: firstArg) {
+    resolvedURL = explicitURL
+} else if let started = startEmbeddedPythonBackend() {
+    resolvedURL = started.0
+    resolvedToken = started.1
+    managedProc = started.2
+}
+
+guard let finalURL = resolvedURL else {
+    fputs("Usage: TCPOptimizerHost <url> (or run inside TCP Optimizer.app)\n", stderr)
     exit(2)
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = AppDelegate(url: url)
+let delegate = AppDelegate(url: finalURL, token: resolvedToken, defaultKeepInMenuBar: isAppBundle)
+delegate.backendProcess = managedProc
 app.delegate = delegate
 app.run()
 """
@@ -200,17 +408,21 @@ def ensure_native_host_binary():
         return None
 
 
-def launch_ui(url, prefer_browser=False):
+def launch_ui(url, prefer_browser=False, session_token=None):
     """
-    Open the UI either in the native macOS WKWebView app window or in the
+    Open the UI either in the native macOS WKWebView + menu bar host or in the
     user's default browser. Returns `(mode, popen_or_none)`.
     """
     if not prefer_browser:
         host_bin = ensure_native_host_binary()
         if host_bin:
             try:
+                env = dict(os.environ)
+                if session_token:
+                    env["TCP_OPTIMIZER_TOKEN"] = session_token
                 proc = subprocess.Popen(
                     [host_bin, url],
+                    env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
@@ -1007,16 +1219,27 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         font-variant-numeric: tabular-nums;
       }
 
-      /* Tables */
+      /* Tables (per modern-web-guidance `responsive-table`) */
       .table-wrap {
-        overflow-x: auto;
+        overflow: auto;
+        max-inline-size: 100%;
+        max-block-size: min(460px, 75vh);
+        container-type: inline-size;
         border: 1px solid var(--border);
         border-radius: var(--radius-md);
       }
 
       .data-table {
         width: 100%;
+        border-collapse: separate;
+        border-spacing: 0;
         font-size: 13px;
+      }
+
+      .data-table thead {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 1;
       }
 
       .data-table th {
@@ -1303,7 +1526,35 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       .sysctl-input-col:has(:is(input:user-invalid, input.user-invalid-fallback)) .error-msg,
-      .mtu-input-wrap:has(:is(input:user-invalid, input.user-invalid-fallback)) .error-msg {
+      .mtu-input-wrap:has(:is(input:user-invalid, input.user-invalid-fallback)) .error-msg,
+      .profile-input-wrap:has(:is(input:user-invalid, input.user-invalid-fallback)) .error-msg {
+        display: block;
+      }
+
+      .profile-list {
+        display: flex;
+        flex-direction: column;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        overflow: hidden;
+      }
+
+      .profile-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 12px 16px;
+        background-color: var(--surface-subtle);
+      }
+
+      .profile-row:not(:last-child) {
+        border-bottom: 1px solid var(--border);
+      }
+
+      .hop-bar-svg {
+        width: 104px;
+        height: 12px;
         display: block;
       }
 
@@ -1650,7 +1901,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
                 Separates local Wi-Fi or Ethernet hops from upstream ISP routing and DNS lookup latency
               </p>
             </div>
-            <span id="path-updated-tag" class="tag tag-info">Probing</span>
+            <div class="btn-row">
+              <button type="button" id="overview-trace-btn" class="btn btn-sm">Trace route hops</button>
+              <span id="path-updated-tag" class="tag tag-info">Probing</span>
+            </div>
           </div>
 
           <div class="path-strip">
@@ -1751,9 +2005,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
 
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-labelledby="overview-sysctl-caption">
             <table class="data-table">
-              <caption class="visually-hidden">Live macOS kernel TCP and UDP sysctl values compared against defaults</caption>
+              <caption id="overview-sysctl-caption" class="visually-hidden">Live macOS kernel TCP and UDP sysctl values compared against defaults</caption>
               <thead>
                 <tr>
                   <th scope="col">Parameter</th>
@@ -1792,6 +2046,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" class="btn btn-sm" data-check="ifconfig">Interfaces &amp; MTU</button>
             <button type="button" class="btn btn-sm" data-check="services">Service priority</button>
             <button type="button" class="btn btn-sm" data-check="ping">Gateway &amp; ping</button>
+            <button type="button" class="btn btn-sm" data-check="traceroute">Route hops</button>
+            <button type="button" class="btn btn-sm" data-check="captive">Captive portal</button>
             <button type="button" class="btn btn-sm" data-check="dns">DNS latency</button>
             <button type="button" class="btn btn-sm" data-check="pmtud">Path MTU</button>
             <button type="button" class="btn btn-sm" data-check="tcp_stats">TCP &amp; sockets</button>
@@ -1801,7 +2057,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         <div id="diag-progress" class="progress-strip" hidden>
           <div class="progress-left">
-            <progress id="diag-progress-bar" max="8" value="0"></progress>
+            <progress id="diag-progress-bar" max="9" value="0"></progress>
             <span id="diag-progress-label" class="num">Running checks</span>
           </div>
           <button type="button" id="cancel-diag-btn" class="btn btn-sm">Stop</button>
@@ -1831,6 +2087,82 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       <!-- VIEW 3: QUICK FIXES -->
       <section id="view-fixes" class="stack-lg" hidden>
+        <div class="card stack-md">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Per-network profiles</h2>
+              <p class="card-desc">
+                Save DNS, MTU, and socket tuning presets for specific networks (home fiber, office dock, hotel Wi-Fi, or VPN)
+              </p>
+            </div>
+            <span id="current-network-tag" class="tag tag-info">Detecting route</span>
+          </div>
+
+          <form id="network-profile-form" class="stack-md" aria-label="Save network profile" novalidate>
+            <div class="grid-2">
+              <div class="field-group">
+                <label class="field-label" for="profile-name-input">Profile name</label>
+                <span id="profile-name-hint" class="field-hint">Example: Home Fiber, Office Ethernet, Travel Wi-Fi</span>
+                <div class="profile-input-wrap">
+                  <input
+                    type="text"
+                    id="profile-name-input"
+                    name="profile_name"
+                    class="text-input"
+                    maxlength="64"
+                    required
+                    placeholder="Home Fiber"
+                    aria-invalid="false"
+                    aria-describedby="profile-name-hint"
+                    data-error="profile-name-error"
+                  >
+                  <div id="profile-name-error" class="error-msg">Enter a profile name (1 to 64 characters).</div>
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="profile-preset-select">Kernel tuning preset</label>
+                <span id="profile-preset-hint" class="field-hint">Applied alongside DNS and MTU in one batch</span>
+                <select id="profile-preset-select" name="profile_preset" class="select-input" aria-describedby="profile-preset-hint"></select>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field-group">
+                <label class="field-label" for="profile-dns-select">DNS resolver mode</label>
+                <span id="profile-dns-hint" class="field-hint">Choose DHCP automatic for hotel or café captive portals</span>
+                <select id="profile-dns-select" name="profile_dns" class="select-input" aria-describedby="profile-dns-hint">
+                  <option value="current">Capture current service DNS</option>
+                  <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+                  <option value="google">Google (8.8.8.8)</option>
+                  <option value="quad9">Quad9 (9.9.9.9)</option>
+                  <option value="dhcp">DHCP automatic (captive-portal safe)</option>
+                  <option value="keep">Leave DNS unchanged</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="profile-mtu-select">Interface MTU</label>
+                <span id="profile-mtu-hint" class="field-hint">Standard 1500 for LAN/Wi-Fi; 1420 for WireGuard/VPN</span>
+                <select id="profile-mtu-select" name="profile_mtu" class="select-input" aria-describedby="profile-mtu-hint">
+                  <option value="keep">Leave MTU unchanged</option>
+                  <option value="1500">1500 bytes (Standard)</option>
+                  <option value="1420">1420 bytes (VPN / WireGuard)</option>
+                  <option value="current">Capture current service MTU</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="bdp-result">
+              <label class="check-field" for="profile-bind-checkbox">
+                <input type="checkbox" id="profile-bind-checkbox" name="bind_current" checked>
+                <span>Match automatically to current route signature</span>
+              </label>
+              <button type="submit" id="save-profile-btn" class="btn btn-primary btn-sm">Save network profile</button>
+            </div>
+          </form>
+
+          <div id="saved-profiles-list"></div>
+        </div>
+
         <div class="card">
           <div class="card-header">
             <div>
@@ -1864,7 +2196,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
               <button type="button" class="btn btn-sm" data-dns-preset="cloudflare">Cloudflare (1.1.1.1)</button>
               <button type="button" class="btn btn-sm" data-dns-preset="google">Google (8.8.8.8)</button>
               <button type="button" class="btn btn-sm" data-dns-preset="quad9">Quad9 (9.9.9.9)</button>
-              <button type="button" class="btn btn-sm" data-dns-preset="dhcp">Reset to DHCP</button>
+              <button type="button" class="btn btn-sm" data-dns-preset="dhcp">DHCP automatic (portal-safe)</button>
             </div>
             <div class="btn-row">
               <button type="button" id="flush-dns-btn" class="btn btn-sm">Flush macOS DNS cache</button>
@@ -1970,6 +2302,46 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         <div class="card stack-md">
           <div class="card-header">
             <div>
+              <h2 class="card-title">Router SQM / bufferbloat calculator</h2>
+              <p class="card-desc">
+                Mac socket buffers cannot fix upstream router queue bloat; configure CAKE or FQ-CoDel shaper limits on your router to keep latency flat under load
+              </p>
+            </div>
+            <span id="sqm-grade-tag" class="tag tag-info">90% rule</span>
+          </div>
+
+          <div class="grid-3">
+            <div class="field-group">
+              <label class="field-label" for="sqm-dl-input">Measured downlink (Mbps)</label>
+              <span id="sqm-dl-hint" class="field-hint">Auto-filled after Network Quality runs</span>
+              <input type="number" id="sqm-dl-input" name="sqm_dl" class="text-input num-input" min="1" max="100000" value="500" aria-describedby="sqm-dl-hint">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sqm-ul-input">Measured uplink (Mbps)</label>
+              <span id="sqm-ul-hint" class="field-hint">Upstream queues saturate first on asymmetric links</span>
+              <input type="number" id="sqm-ul-input" name="sqm_ul" class="text-input num-input" min="1" max="100000" value="40" aria-describedby="sqm-ul-hint">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="sqm-link-select">Access link framing</label>
+              <span id="sqm-link-hint" class="field-hint">Sets CAKE per-packet overhead bytes</span>
+              <select id="sqm-link-select" name="sqm_link" class="select-input" aria-describedby="sqm-link-hint">
+                <option value="ethernet">Fiber / Ethernet ONT (44 B)</option>
+                <option value="docsis">Cable Modem DOCSIS (18 B)</option>
+                <option value="pppoe">PPPoE Fiber / VDSL (34 B)</option>
+                <option value="wireless">Fixed Wireless / 5G / Satellite (0 B)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="bdp-result">
+            <div id="sqm-summary-text" class="card-desc"></div>
+            <button type="button" id="copy-sqm-btn" class="btn btn-sm">Copy SQM values</button>
+          </div>
+        </div>
+
+        <div class="card stack-md">
+          <div class="card-header">
+            <div>
               <h2 class="card-title">Tuning profiles</h2>
               <p class="card-desc">
                 Apply a validated bundle of <code>sysctl</code> socket buffer, window scaling, and congestion signaling parameters
@@ -1977,9 +2349,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             </div>
           </div>
           <div class="preset-grid" id="preset-cards-grid"></div>
-          <div id="preset-diff-box" class="table-wrap" hidden>
+          <div id="preset-diff-box" class="table-wrap" tabindex="0" role="region" aria-labelledby="preset-diff-caption" hidden>
             <table class="data-table">
-              <caption class="visually-hidden">Selected tuning profile parameter changes compared to live kernel values</caption>
+              <caption id="preset-diff-caption" class="visually-hidden">Selected tuning profile parameter changes compared to live kernel values</caption>
               <thead>
                 <tr>
                   <th scope="col">Parameter</th>
@@ -2079,9 +2451,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
           <div id="comparison-bars" class="delta-chart"></div>
 
-          <div class="table-wrap">
+          <div class="table-wrap" tabindex="0" role="region" aria-labelledby="comparison-caption">
             <table class="data-table">
-              <caption class="visually-hidden">Before and after network benchmark metrics comparison</caption>
+              <caption id="comparison-caption" class="visually-hidden">Before and after network benchmark metrics comparison</caption>
               <thead>
                 <tr>
                   <th scope="col">Metric</th>
@@ -2092,6 +2464,43 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
                 </tr>
               </thead>
               <tbody id="comparison-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card stack-md">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Benchmark history</h2>
+              <p class="card-desc">
+                Timestamped throughput, responsiveness, and DNS runs saved across sessions by network route
+              </p>
+            </div>
+            <div class="btn-row">
+              <button type="button" id="clear-history-btn" class="btn btn-quiet btn-sm" hidden>Clear history</button>
+            </div>
+          </div>
+
+          <div id="bench-history-empty" class="empty-state">
+            No benchmark runs recorded yet — capture a baseline above to start tracking network performance over time
+          </div>
+
+          <div id="bench-history-wrap" class="table-wrap" tabindex="0" role="region" aria-labelledby="bench-history-caption" hidden>
+            <table class="data-table">
+              <caption id="bench-history-caption" class="visually-hidden">Historical network benchmark runs by timestamp and network</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Captured</th>
+                  <th scope="col">Run</th>
+                  <th scope="col">Network</th>
+                  <th scope="col" class="num-col">Downlink</th>
+                  <th scope="col" class="num-col">Uplink</th>
+                  <th scope="col" class="num-col">Responsiveness</th>
+                  <th scope="col" class="num-col">DNS</th>
+                  <th scope="col">Baseline</th>
+                </tr>
+              </thead>
+              <tbody id="bench-history-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -2150,6 +2559,20 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         "ifconfig",
         "services",
         "ping",
+        "traceroute",
+        "captive",
+        "dns",
+        "pmtud",
+        "tcp_stats",
+        "networkquality"
+      ];
+
+      const RUN_ALL_SEQUENCE = [
+        "wifi",
+        "ifconfig",
+        "services",
+        "ping",
+        "captive",
         "dns",
         "pmtud",
         "tcp_stats",
@@ -2161,6 +2584,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         ifconfig: "Interfaces + MTU",
         services: "Service Order + Proxies",
         ping: "Gateway + Internet Ping",
+        traceroute: "Route Hops (Traceroute)",
+        captive: "Captive Portal Check",
         dns: "DNS Lookup",
         pmtud: "Path MTU Discovery",
         tcp_stats: "TCP Stack + Interface Stats",
@@ -2193,6 +2618,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
       let liveProbeInFlight = false;
       let allRawExpanded = false;
       let latestBdpRecommended = null;
+      let latestSqmCopyText = "";
+      let measuredIdleMs = null;
+      let measuredLoadedMs = null;
 
       // --- Helpers ---
       function el(tag, attrs = {}, children = []) {
@@ -2726,6 +3154,57 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           `In-flight BDP: ${res.bdpDisp} — recommends ${res.autoMb} MB auto-buffers (scale factor ${res.winScale}, maxsockbuf ${res.recommended["kern.ipc.maxsockbuf"] / 1048576} MB)`;
       }
 
+      // --- Router SQM / Bufferbloat Calculator ---
+      function renderSqmAdvisor() {
+        const dl = Math.max(1, Math.min(100000, Number(document.getElementById("sqm-dl-input").value) || 500));
+        const ul = Math.max(0.5, Math.min(100000, Number(document.getElementById("sqm-ul-input").value) || 40));
+        const linkType = document.getElementById("sqm-link-select").value || "ethernet";
+
+        const framingMap = {
+          ethernet: { overhead: 44, keyword: "ethernet" },
+          docsis: { overhead: 18, keyword: "docsis" },
+          pppoe: { overhead: 34, keyword: "pppoe-ptm" },
+          wireless: { overhead: 0, keyword: "raw" }
+        };
+        const framing = framingMap[linkType] || framingMap.ethernet;
+
+        let bloatMs = null;
+        if (typeof measuredIdleMs === "number" && typeof measuredLoadedMs === "number") {
+          bloatMs = Math.max(0, measuredLoadedMs - measuredIdleMs);
+        }
+        const severe = bloatMs !== null && bloatMs >= 200;
+        const factor = severe ? 0.85 : 0.90;
+        const dlShaper = Math.round(dl * factor * 10) / 10;
+        const ulShaper = Math.round(ul * factor * 10) / 10;
+        const dlKbps = Math.round(dlShaper * 1000);
+        const ulKbps = Math.round(ulShaper * 1000);
+
+        const tag = document.getElementById("sqm-grade-tag");
+        if (bloatMs === null) {
+          tag.className = "tag tag-info";
+          tag.textContent = `${Math.round(factor * 100)}% shaper target`;
+        } else if (bloatMs < 15) {
+          tag.className = "tag tag-ok";
+          tag.textContent = `Grade A (+${bloatMs.toFixed(0)} ms)`;
+        } else if (bloatMs < 60) {
+          tag.className = "tag tag-info";
+          tag.textContent = `Grade B (+${bloatMs.toFixed(0)} ms)`;
+        } else {
+          tag.className = "tag tag-warning";
+          tag.textContent = severe ? `Grade D (+${bloatMs.toFixed(0)} ms)` : `Grade C (+${bloatMs.toFixed(0)} ms)`;
+        }
+
+        const summary =
+          `Router SQM target: ${dlShaper} Mbps (${dlKbps.toLocaleString()} kbps) down · ` +
+          `${ulShaper} Mbps (${ulKbps.toLocaleString()} kbps) up · ` +
+          `CAKE overhead ${framing.overhead} B (${framing.keyword})`;
+        document.getElementById("sqm-summary-text").textContent = summary;
+        latestSqmCopyText =
+          `SQM Download: ${dlShaper} Mbps (${dlKbps} kbps)\n` +
+          `SQM Upload: ${ulShaper} Mbps (${ulKbps} kbps)\n` +
+          `Queue Discipline: CAKE / fq_codel (overhead ${framing.overhead} bytes, ${framing.keyword})`;
+      }
+
       // --- Diagnostics ---
       function setDiagBusy(busy, labelText = "", step = 0, total = 8) {
         diagBusy = busy;
@@ -2776,14 +3255,94 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           actBox.hidden = true;
         }
 
-        // Pre-populate BDP Advisor with live measured bandwidth/RTT when available
+        // Pre-populate BDP & Router SQM Advisors with live measured bandwidth/RTT when available
         if (typeof syn.measured_downlink_mbps === "number" && syn.measured_downlink_mbps > 1) {
           document.getElementById("bdp-bw-input").value = String(Math.round(syn.measured_downlink_mbps));
+          document.getElementById("sqm-dl-input").value = String(Math.round(syn.measured_downlink_mbps));
+        }
+        if (typeof syn.measured_uplink_mbps === "number" && syn.measured_uplink_mbps > 0.5) {
+          document.getElementById("sqm-ul-input").value = String(Math.round(syn.measured_uplink_mbps * 10) / 10);
         }
         if (typeof syn.measured_rtt_ms === "number" && syn.measured_rtt_ms > 0.5) {
           document.getElementById("bdp-rtt-input").value = String(Math.round(syn.measured_rtt_ms * 10) / 10);
+          measuredIdleMs = syn.measured_rtt_ms;
+        }
+        if (typeof syn.measured_loaded_ms === "number") {
+          measuredLoadedMs = syn.measured_loaded_ms;
         }
         renderBdpAdvisor();
+        renderSqmAdvisor();
+      }
+
+      function createHopTable(hops) {
+        const maxRtt = Math.max(10, ...hops.map((h) => h.avg_ms || 0));
+        const svgNS = "http://www.w3.org/2000/svg";
+        const tbody = el("tbody");
+
+        for (const h of hops) {
+          const lossTone = h.ip === "*" ? "info" : (h.loss_pct >= 34 ? "error" : (h.loss_pct > 0 ? "warning" : "ok"));
+          const rttStr = typeof h.avg_ms === "number" ? `${h.avg_ms.toFixed(1)} ms` : "—";
+          const deltaStr = typeof h.delta_ms === "number"
+            ? `${h.delta_ms >= 0 ? "+" : ""}${h.delta_ms.toFixed(1)} ms`
+            : "—";
+
+          const svg = document.createElementNS(svgNS, "svg");
+          svg.setAttribute("class", "hop-bar-svg");
+          svg.setAttribute("viewBox", "0 0 104 12");
+          svg.setAttribute("aria-hidden", "true");
+          if (typeof h.avg_ms === "number") {
+            const w = Math.max(3, Math.round((Math.min(h.avg_ms, maxRtt) / maxRtt) * 100));
+            const rect = document.createElementNS(svgNS, "rect");
+            rect.setAttribute("x", "0");
+            rect.setAttribute("y", "2");
+            rect.setAttribute("width", String(w));
+            rect.setAttribute("height", "8");
+            rect.setAttribute("rx", "2");
+            rect.setAttribute("fill", h.delta_ms >= 35 ? "var(--warn)" : "var(--accent)");
+            svg.append(rect);
+          }
+
+          tbody.append(
+            el("tr", {}, [
+              el("td", { className: "num-col mono", textContent: String(h.hop) }),
+              el("td", { className: "mono", textContent: h.ip === "*" ? "* (ICMP filtered)" : h.ip }),
+              el("td", { textContent: h.zone || "" }),
+              el("td", { className: "num-col mono" }, [
+                el("span", {
+                  className: h.loss_pct > 0 && h.ip !== "*" ? `tag tag-${lossTone}` : "state-muted",
+                  textContent: `${h.loss_pct.toFixed(0)}%`
+                })
+              ]),
+              el("td", { className: "num-col mono", textContent: rttStr }),
+              el("td", { className: "num-col mono", textContent: deltaStr }),
+              el("td", {}, [svg])
+            ])
+          );
+        }
+
+        const capId = `hop-cap-${Math.random().toString(36).slice(2, 8)}`;
+        return el("div", {
+          className: "table-wrap",
+          tabindex: "0",
+          role: "region",
+          "aria-labelledby": capId
+        }, [
+          el("table", { className: "data-table" }, [
+            el("caption", { id: capId, className: "visually-hidden", textContent: "Hop-by-hop traceroute latency and packet loss" }),
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { scope: "col", className: "num-col", textContent: "Hop" }),
+                el("th", { scope: "col", textContent: "Responder IP" }),
+                el("th", { scope: "col", textContent: "Segment" }),
+                el("th", { scope: "col", className: "num-col", textContent: "Loss" }),
+                el("th", { scope: "col", className: "num-col", textContent: "Avg RTT" }),
+                el("th", { scope: "col", className: "num-col", textContent: "Step Δ" }),
+                el("th", { scope: "col", textContent: "Profile" })
+              ])
+            ]),
+            tbody
+          ])
+        ]);
       }
 
       function createReportCard(rep) {
@@ -2818,6 +3377,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             );
           }
           cardChildren.push(dl);
+        }
+
+        if (Array.isArray(rep.meta?.hops) && rep.meta.hops.length) {
+          cardChildren.push(createHopTable(rep.meta.hops));
         }
 
         if (rep.issues && rep.issues.length) {
@@ -2927,6 +3490,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           "Service Order + Proxies",
           "Wi-Fi Link Info",
           "Gateway + Internet Ping",
+          "Route Hops (Traceroute)",
+          "Captive Portal Check",
           "Path MTU Discovery",
           "DNS Lookup",
           "Network Quality Test",
@@ -2978,7 +3543,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         const nqMeta = byTitle["Network Quality Test"]?.meta || {};
         const pingMeta = byTitle["Gateway + Internet Ping"]?.meta || {};
         const measuredBw = nqMeta.downlink_mbps;
+        const measuredUl = nqMeta.uplink_mbps;
         const measuredRtt = nqMeta.idle_ms || pingMeta.inet_stats?.avg;
+        const measuredLoaded = nqMeta.resp_ms;
 
         let status = "OK";
         let headline = "";
@@ -2995,7 +3562,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           if (typeof measuredRtt === "number") bits.push(`${measuredRtt.toFixed(1)} ms base RTT`);
           const suffix = bits.length ? ` (${bits.join(", ")})` : "";
           headline = `No misconfigurations or physical bottlenecks detected across ${reports.length} check${reports.length === 1 ? "" : "s"}${suffix}`;
-          detail = "Link negotiation, routing order, MTU, DNS lookup, and ICMP reachability are healthy.";
+          detail = "Link negotiation, routing order, captive portal check, MTU, DNS lookup, and ICMP reachability are healthy.";
         }
 
         return {
@@ -3005,7 +3572,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           counts,
           actions: actions.slice(0, 4),
           measured_downlink_mbps: measuredBw,
-          measured_rtt_ms: measuredRtt
+          measured_uplink_mbps: measuredUl,
+          measured_rtt_ms: measuredRtt,
+          measured_loaded_ms: measuredLoaded
         };
       }
 
@@ -3040,9 +3609,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         const normSlot = slotIdx >= 0 ? slotIdx : 99;
 
         const idx = collectedReports.findIndex((r) => r.title === rep.title);
-        if (idx >= 0) collectedReports[idx] = rep;
-        else collectedReports.push(rep);
-        collectedReports.sort((a, b) => {
+        const nextReports = idx >= 0 ? collectedReports.with(idx, rep) : [...collectedReports, rep];
+        collectedReports = nextReports.toSorted((a, b) => {
           const ai = a.check_id ? CHECK_ORDER.indexOf(a.check_id) : 99;
           const bi = b.check_id ? CHECK_ORDER.indexOf(b.check_id) : 99;
           return (ai >= 0 ? ai : 99) - (bi >= 0 ? bi : 99);
@@ -3132,20 +3700,22 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         const container = document.getElementById("diag-results");
         container.replaceChildren();
-        CHECK_ORDER.forEach((cid, idx) => {
+        const totalChecks = RUN_ALL_SEQUENCE.length;
+        for (const cid of RUN_ALL_SEQUENCE) {
+          const idx = CHECK_ORDER.indexOf(cid);
           const label = CHECK_LABELS[cid] || cid;
           container.append(
             el("div", {
               id: `diag-slot-${cid}`,
               className: "diag-card diag-card-pending",
-              dataset: { slotIndex: String(idx) },
+              dataset: { slotIndex: String(idx >= 0 ? idx : 99) },
               textContent: `Pending: ${label}`
             })
           );
-        });
+        }
 
         diagAbortController = new AbortController();
-        setDiagBusy(true, "Running parallel link, routing, DNS, and MTU checks (0/8)", 0, 8);
+        setDiagBusy(true, `Running parallel link, portal, DNS, and MTU checks (0/${totalChecks})`, 0, totalChecks);
 
         try {
           const res = await fetch("/api/diag-all", {
@@ -3162,30 +3732,44 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           let buffer = "";
           let completed = 0;
 
+          const processStreamLine = (line) => {
+            if (!line.trim()) return false;
+            const msg = JSON.parse(line);
+            if (msg.type === "status") {
+              setDiagBusy(true, msg.message, completed, msg.total || totalChecks);
+            } else if (msg.type === "report") {
+              completed += 1;
+              upsertReportCard(msg.report);
+              setDiagBusy(true, `Completed ${completed}/${totalChecks}: ${msg.report.title}`, completed, totalChecks);
+            } else if (msg.type === "synthesis") {
+              renderSynthesisBanner(msg.synthesis);
+            } else if (msg.type === "hop") {
+              updateHopUI(msg.hop);
+            } else if (msg.type === "cancelled") {
+              return true;
+            }
+            return false;
+          };
+
           while (true) {
             const { value, done } = await reader.read();
-            if (done) break;
+            if (done) {
+              buffer += decoder.decode();
+              if (buffer.trim()) processStreamLine(buffer);
+              break;
+            }
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split("\n");
             buffer = lines.pop() || "";
 
+            let shouldStop = false;
             for (const line of lines) {
-              if (!line.trim()) continue;
-              const msg = JSON.parse(line);
-              if (msg.type === "status") {
-                setDiagBusy(true, msg.message, completed, msg.total || 8);
-              } else if (msg.type === "report") {
-                completed += 1;
-                upsertReportCard(msg.report);
-                setDiagBusy(true, `Completed ${completed}/8: ${msg.report.title}`, completed, 8);
-              } else if (msg.type === "synthesis") {
-                renderSynthesisBanner(msg.synthesis);
-              } else if (msg.type === "hop") {
-                updateHopUI(msg.hop);
-              } else if (msg.type === "cancelled") {
+              if (processStreamLine(line)) {
+                shouldStop = true;
                 break;
               }
             }
+            if (shouldStop) break;
           }
           // Remove any remaining pending placeholders if stopped early
           for (const pending of container.querySelectorAll(".diag-card-pending")) {
@@ -3518,7 +4102,108 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
-      // --- Benchmark ---
+      // --- Per-Network Profiles ---
+      function renderNetworkProfiles() {
+        const net = state.network || {};
+        const profiles = state.network_profiles || [];
+        const netTag = document.getElementById("current-network-tag");
+        if (net.matched_profile) {
+          netTag.className = "tag tag-ok";
+          netTag.textContent = `${net.label || "Active"} · ${net.matched_profile}`;
+        } else {
+          netTag.className = "tag tag-info";
+          netTag.textContent = net.label || "Offline";
+        }
+
+        const presetSel = document.getElementById("profile-preset-select");
+        const prevPreset = presetSel.value;
+        presetSel.replaceChildren();
+        presetSel.append(el("option", { value: "Balanced Gigabit", textContent: "Balanced Gigabit" }));
+        for (const name of Object.keys(state.presets || {})) {
+          if (name === "Balanced Gigabit") continue;
+          presetSel.append(el("option", { value: name, textContent: name }));
+        }
+        presetSel.append(el("option", { value: "current", textContent: "Capture live sysctl values" }));
+        presetSel.append(el("option", { value: "keep", textContent: "Leave sysctls unchanged" }));
+        if ([...presetSel.options].some((o) => o.value === prevPreset)) {
+          presetSel.value = prevPreset;
+        }
+
+        const listHost = document.getElementById("saved-profiles-list");
+        listHost.replaceChildren();
+        if (!profiles.length) {
+          listHost.append(
+            el("div", {
+              className: "field-hint",
+              textContent: "No saved network profiles yet — save a profile above for quick switching between home, travel Wi-Fi, and VPN"
+            })
+          );
+          return;
+        }
+
+        const listEl = el("div", { className: "profile-list" });
+        for (const prof of profiles) {
+          const isMatched = Boolean(net.fingerprint && prof.fingerprint && net.fingerprint === prof.fingerprint);
+          const summaryBits = [];
+          if (prof.preset) summaryBits.push(prof.preset);
+          else if (prof.sysctls) summaryBits.push("Custom sysctls");
+          if (Array.isArray(prof.dns_servers) && prof.dns_servers.length) {
+            summaryBits.push(prof.dns_servers[0] === "Empty" ? "DHCP DNS" : `DNS ${prof.dns_servers[0]}`);
+          }
+          if (prof.mtu) summaryBits.push(`MTU ${prof.mtu}`);
+
+          const applyBtn = el("button", { type: "button", className: "btn btn-primary btn-sm", textContent: "Apply" });
+          applyBtn.addEventListener("click", async () => {
+            applyBtn.disabled = true;
+            try {
+              const res = await api("/api/profiles/apply", "POST", { id: prof.id });
+              if (res.ok) {
+                if (res.state) Object.assign(state, res.state);
+                renderAllFromState();
+                showNotice(res.message || `Applied '${prof.name}'.`, "ok");
+              } else {
+                showNotice(res.error || "Failed to apply network profile.", "error");
+              }
+            } finally {
+              applyBtn.disabled = false;
+            }
+          });
+
+          const delBtn = el("button", { type: "button", className: "btn btn-quiet btn-sm", textContent: "Delete" });
+          delBtn.addEventListener("click", async () => {
+            delBtn.disabled = true;
+            try {
+              const res = await api("/api/profiles/delete", "POST", { id: prof.id });
+              if (res.ok) {
+                if (res.state) Object.assign(state, res.state);
+                renderNetworkProfiles();
+                announce(`Deleted network profile ${prof.name}.`);
+              }
+            } finally {
+              delBtn.disabled = false;
+            }
+          });
+
+          listEl.append(
+            el("div", { className: "profile-row" }, [
+              el("div", {}, [
+                el("div", { className: "diag-title-row" }, [
+                  el("strong", { textContent: prof.name }),
+                  isMatched ? el("span", { className: "tag tag-ok", textContent: "Matched route" }) : null
+                ]),
+                el("div", {
+                  className: "field-hint",
+                  textContent: `${prof.network_label || "Any network"} · ${summaryBits.join(" · ") || "No overrides"}`
+                })
+              ]),
+              el("div", { className: "btn-row" }, [applyBtn, delBtn])
+            ])
+          );
+        }
+        listHost.append(listEl);
+      }
+
+      // --- Benchmark & Benchmark History ---
       function renderBenchmarkState() {
         const base = state.baseline_findings || [];
         const baseBox = document.getElementById("baseline-summary-box");
@@ -3531,7 +4216,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           baseBox.hidden = false;
           cmpBtn.disabled = false;
           clrBtn.hidden = false;
-          baseTs.textContent = state.baseline_timestamp ? `Captured ${state.baseline_timestamp}` : "";
+          const netPart = state.baseline_network ? ` · ${state.baseline_network}` : "";
+          baseTs.textContent = state.baseline_timestamp ? `Captured ${state.baseline_timestamp}${netPart}` : "";
           baseGrid.replaceChildren();
           for (const item of base) {
             baseGrid.append(
@@ -3545,6 +4231,70 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           baseBox.hidden = true;
           cmpBtn.disabled = true;
           clrBtn.hidden = true;
+        }
+        renderBenchmarkHistory();
+      }
+
+      function renderBenchmarkHistory() {
+        const entries = state.benchmark_history || [];
+        const emptyEl = document.getElementById("bench-history-empty");
+        const wrapEl = document.getElementById("bench-history-wrap");
+        const clrHistBtn = document.getElementById("clear-history-btn");
+        const tbody = document.getElementById("bench-history-tbody");
+
+        tbody.replaceChildren();
+        if (!entries.length) {
+          emptyEl.hidden = false;
+          wrapEl.hidden = true;
+          clrHistBtn.hidden = true;
+          return;
+        }
+
+        emptyEl.hidden = true;
+        wrapEl.hidden = false;
+        clrHistBtn.hidden = false;
+
+        for (const entry of entries) {
+          const m = entry.metrics || {};
+          const dlStr = typeof m.downlink_mbps === "number" ? `${m.downlink_mbps.toFixed(1)} Mbps` : "—";
+          const ulStr = typeof m.uplink_mbps === "number" ? `${m.uplink_mbps.toFixed(1)} Mbps` : "—";
+          const respStr = typeof m.resp_rpm === "number" ? `${Math.round(m.resp_rpm)} RPM` : "—";
+          const dnsStr = typeof m.dns_ms === "number" ? `${m.dns_ms.toFixed(0)} ms` : "—";
+          const isActiveBase = Boolean(state.baseline_timestamp && entry.timestamp === state.baseline_timestamp);
+
+          let actionNode;
+          if (isActiveBase) {
+            actionNode = el("span", { className: "tag tag-ok", textContent: "Active baseline" });
+          } else {
+            const useBtn = el("button", { type: "button", className: "btn btn-sm", textContent: "Use as baseline" });
+            useBtn.addEventListener("click", async () => {
+              useBtn.disabled = true;
+              try {
+                const res = await api("/api/benchmark/select-baseline", "POST", { id: entry.id });
+                if (res.ok) {
+                  if (res.state) Object.assign(state, res.state);
+                  renderBenchmarkState();
+                  showNotice(res.message || "Updated active baseline.", "ok");
+                }
+              } finally {
+                useBtn.disabled = false;
+              }
+            });
+            actionNode = useBtn;
+          }
+
+          tbody.append(
+            el("tr", {}, [
+              el("td", { className: "mono", textContent: entry.timestamp || "" }),
+              el("td", { textContent: entry.label || "Run" }),
+              el("td", { textContent: entry.network || "Local Mac" }),
+              el("td", { className: "num-col mono", textContent: dlStr }),
+              el("td", { className: "num-col mono", textContent: ulStr }),
+              el("td", { className: "num-col mono", textContent: respStr }),
+              el("td", { className: "num-col mono", textContent: dnsStr }),
+              el("td", {}, [actionNode])
+            ])
+          );
         }
       }
 
@@ -3629,11 +4379,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         renderSnapshotBanner();
         renderOverviewSysctls();
         renderServices();
+        renderNetworkProfiles();
         renderPresets();
         renderSysctlEditor();
         renderPersistence();
         renderBenchmarkState();
         renderBdpAdvisor();
+        renderSqmAdvisor();
       }
 
       // --- Wire Event Listeners ---
@@ -3643,6 +4395,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         document.getElementById("jump-tuning-btn").addEventListener("click", () => switchView("tuning"));
+        document.getElementById("overview-trace-btn").addEventListener("click", () => runSingleCheck("traceroute"));
 
         document.getElementById("notice-dismiss-btn").addEventListener("click", () => {
           document.getElementById("notice-bar").hidden = true;
@@ -3692,6 +4445,42 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             el("div", { className: "empty-state", textContent: "Diagnostic results cleared — select a check above or press Run all checks (⌘R)" })
           );
           syncExpandAllButtonState();
+        });
+
+        // Per-Network Profile form
+        document.getElementById("network-profile-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const nameInput = document.getElementById("profile-name-input");
+          if (!syncFieldValidity(nameInput, true)) {
+            nameInput.focus();
+            return;
+          }
+          const dnsSel = document.getElementById("profile-dns-select").value;
+          const payload = {
+            name: nameInput.value.trim(),
+            service: document.getElementById("service-select").value,
+            preset: document.getElementById("profile-preset-select").value,
+            dns_mode: DNS_PRESETS[dnsSel] ? "preset" : dnsSel,
+            dns_servers: DNS_PRESETS[dnsSel] || null,
+            mtu: document.getElementById("profile-mtu-select").value,
+            bind_current: document.getElementById("profile-bind-checkbox").checked
+          };
+          const saveBtn = document.getElementById("save-profile-btn");
+          saveBtn.disabled = true;
+          try {
+            const res = await api("/api/profiles/save", "POST", payload);
+            if (res.ok) {
+              if (res.state) Object.assign(state, res.state);
+              nameInput.value = "";
+              syncFieldValidity(nameInput);
+              renderNetworkProfiles();
+              showNotice(res.message || "Saved network profile.", "ok");
+            } else {
+              showNotice(res.error || "Failed to save network profile.", "error");
+            }
+          } finally {
+            saveBtn.disabled = false;
+          }
         });
 
         // Quick Fixes events
@@ -3785,9 +4574,22 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
 
-        // BDP Advisor events
+        // BDP & Router SQM Advisor events
         document.getElementById("bdp-bw-input").addEventListener("input", renderBdpAdvisor);
         document.getElementById("bdp-rtt-input").addEventListener("input", renderBdpAdvisor);
+        document.getElementById("sqm-dl-input").addEventListener("input", renderSqmAdvisor);
+        document.getElementById("sqm-ul-input").addEventListener("input", renderSqmAdvisor);
+        document.getElementById("sqm-link-select").addEventListener("change", renderSqmAdvisor);
+        document.getElementById("copy-sqm-btn").addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          try {
+            await navigator.clipboard.writeText(latestSqmCopyText);
+            btn.textContent = "Copied";
+            setTimeout(() => { btn.textContent = "Copy SQM values"; }, 1500);
+          } catch {
+            showNotice("Clipboard access unavailable.", "warning");
+          }
+        });
         document.getElementById("stage-bdp-btn").addEventListener("click", () => {
           if (!latestBdpRecommended) return;
           for (const [k, v] of Object.entries(latestBdpRecommended)) {
@@ -3913,6 +4715,15 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
 
+        document.getElementById("clear-history-btn").addEventListener("click", async () => {
+          const res = await api("/api/benchmark/clear-history", "POST", {});
+          if (res.ok) {
+            if (res.state) Object.assign(state, res.state);
+            renderBenchmarkHistory();
+            announce("Cleared benchmark history.");
+          }
+        });
+
         document.getElementById("run-compare-btn").addEventListener("click", async (e) => {
           const btn = e.currentTarget;
           const prog = document.getElementById("benchmark-progress");
@@ -3924,6 +4735,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           try {
             const res = await api("/api/benchmark/compare", "POST", {}, diagAbortController.signal);
             if (res.ok && res.report) {
+              if (res.state) Object.assign(state, res.state);
+              renderBenchmarkState();
               renderComparisonReport(res.report);
               announce(res.report.summary);
             } else if (res.error && !res.error.includes("cancelled")) {
@@ -3978,6 +4791,9 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           btn.disabled = false;
         }
       }
+
+      window.__tcpSwitchView = switchView;
+      window.__tcpRunAllChecks = runAllChecks;
 
       initTheme();
       initFormValidation();

@@ -34,17 +34,21 @@ import sys
 import tempfile
 import threading
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
+from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 
 from diagnostics import (
     DiagnosticReport,
     _active_devices_from_ifconfig,
     calculate_bdp_recommendation,
+    calculate_sqm_recommendation,
     compare_benchmarks,
     extract_benchmark_metrics,
     extract_default_gateway,
     format_benchmark_findings,
     format_benchmark_raw,
+    parse_captive_portal_output,
     parse_dns_output,
     parse_ifconfig_output,
     parse_network_services,
@@ -53,13 +57,14 @@ from diagnostics import (
     parse_pmtud_output,
     parse_service_order_output,
     parse_tcp_stats_output,
+    parse_traceroute_output,
     parse_wifi_output,
     synthesize_diagnostics,
 )
 from ui import launch_ui, render_app_html
 
 APP_NAME = "TCP Optimizer"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 LAUNCH_DAEMON_LABEL = "com.cwmoriarty.tcpoptimizer"
 LEGACY_LAUNCH_DAEMON_LABEL = "com.punksm4ck.tcpoptimizer"
 LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LAUNCH_DAEMON_LABEL}.plist"
@@ -70,19 +75,38 @@ CONFIG_DIR = Path.home() / ".config" / "tcp-optimizer"
 DEFAULT_SNAPSHOT_PATH = CONFIG_DIR / "snapshots.json"
 LEGACY_SNAPSHOT_PATH = CONFIG_DIR / "last_snapshot.json"
 DEFAULT_BASELINE_PATH = CONFIG_DIR / "baseline.json"
+DEFAULT_PROFILES_PATH = CONFIG_DIR / "network_profiles.json"
+DEFAULT_BENCH_HISTORY_PATH = CONFIG_DIR / "benchmark_history.json"
 MAX_SNAPSHOT_HISTORY = 10
+MAX_NETWORK_PROFILES = 25
+MAX_BENCH_HISTORY = 30
 
 AIRPORT_BIN = (
     "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/"
     "Current/Resources/airport"
 )
 
-# Canonical top-to-bottom network layer order for UI and CLI reporting
+# Canonical top-to-bottom network layer order for automated full runs (`Run all checks`)
 CHECK_SEQUENCE = [
     "wifi",
     "ifconfig",
     "services",
     "ping",
+    "captive",
+    "dns",
+    "pmtud",
+    "tcp_stats",
+    "networkquality",
+]
+
+# Full set of runnable diagnostic checks (includes on-demand MTR-style `traceroute`)
+ALL_CHECK_IDS = [
+    "wifi",
+    "ifconfig",
+    "services",
+    "ping",
+    "traceroute",
+    "captive",
     "dns",
     "pmtud",
     "tcp_stats",
@@ -724,12 +748,191 @@ class SnapshotManager:
         return True, f"Restored settings captured {snap.get('timestamp', 'earlier')}."
 
 
+class NetworkProfileManager:
+    """
+    Persists named per-network profiles (`0600` permissions) binding DNS
+    resolvers, MTU, and sysctl tuning presets to specific network fingerprints
+    (home fiber, office dock, hotel Wi-Fi, VPN).
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else DEFAULT_PROFILES_PATH
+
+    def list_profiles(self):
+        if not self.path.exists():
+            return []
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+                return [p for p in data["profiles"] if isinstance(p, dict)]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def get_profile(self, profile_id):
+        for p in self.list_profiles():
+            if p.get("id") == profile_id:
+                return p
+        return None
+
+    def save_profile(
+        self,
+        name,
+        fingerprint=None,
+        network_label=None,
+        service=None,
+        preset=None,
+        sysctls=None,
+        dns_servers=None,
+        mtu=None,
+        profile_id=None,
+    ):
+        clean_name = (name or "").strip()
+        if not clean_name or len(clean_name) > 64:
+            raise ValueError("Profile name must be between 1 and 64 characters.")
+
+        if preset is not None and preset != "" and preset not in PRESETS:
+            raise ValueError(f"Unknown tuning profile: {preset}")
+
+        clean_sysctls = None
+        if isinstance(sysctls, dict) and sysctls:
+            clean_sysctls = {}
+            for k, v in sysctls.items():
+                if k in TCP_KEYS and v is not None:
+                    val = int(v)
+                    if TCP_KEYS[k]["min"] <= val <= TCP_KEYS[k]["max"]:
+                        clean_sysctls[k] = val
+
+        clean_dns = None
+        if isinstance(dns_servers, list) and dns_servers:
+            for s in dns_servers:
+                if not isinstance(s, str) or not re.match(r"^(Empty|[0-9a-fA-F:.]+)$", s):
+                    raise ValueError(f"Invalid DNS server address: {s}")
+            clean_dns = list(dns_servers)
+
+        clean_mtu = None
+        if mtu is not None and mtu != "":
+            mtu_int = int(mtu)
+            if not (576 <= mtu_int <= 9000):
+                raise ValueError("MTU must be between 576 and 9,000 bytes.")
+            clean_mtu = mtu_int
+
+        existing = self.list_profiles()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pid = profile_id or f"prof-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+
+        # Replace existing profile when updating by ID or matching name + fingerprint
+        filtered = []
+        for item in existing:
+            if profile_id and item.get("id") == profile_id:
+                pid = profile_id
+                continue
+            if item.get("name") == clean_name and item.get("fingerprint") == (fingerprint or None):
+                pid = item.get("id") or pid
+                continue
+            filtered.append(item)
+
+        entry = {
+            "id": pid,
+            "name": clean_name,
+            "fingerprint": fingerprint or None,
+            "network_label": network_label or None,
+            "service": service or None,
+            "preset": preset if preset else None,
+            "sysctls": clean_sysctls,
+            "dns_servers": clean_dns,
+            "mtu": clean_mtu,
+            "updated_at": now_str,
+        }
+        updated = [entry, *filtered][:MAX_NETWORK_PROFILES]
+        _write_private_json(self.path, {"profiles": updated})
+        return entry
+
+    def delete_profile(self, profile_id):
+        existing = self.list_profiles()
+        remaining = [p for p in existing if p.get("id") != profile_id]
+        if len(remaining) == len(existing):
+            return False
+        if remaining:
+            _write_private_json(self.path, {"profiles": remaining})
+        elif self.path.exists():
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+        return True
+
+
+class BenchmarkHistoryManager:
+    """
+    Persists up to `MAX_BENCH_HISTORY` timestamped benchmark runs tagged with
+    network identity so users can track ISP trends and compare against any run.
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else DEFAULT_BENCH_HISTORY_PATH
+
+    def _load_raw(self):
+        if not self.path.exists():
+            return []
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                return [e for e in data["entries"] if isinstance(e, dict)]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def list_entries(self):
+        return self._load_raw()[:MAX_BENCH_HISTORY]
+
+    def get_entry(self, entry_id):
+        for e in self._load_raw():
+            if e.get("id") == entry_id:
+                return e
+        return None
+
+    def append_entry(self, label, network, metrics, timestamp=None):
+        if not metrics:
+            return None
+        ts = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        entry = {
+            "id": f"bench-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+            "timestamp": ts,
+            "label": label or "Benchmark",
+            "network": network or "Local Mac",
+            "metrics": dict(metrics),
+            "findings": [{"key": k, "value": v} for k, v in format_benchmark_findings(metrics)],
+        }
+        updated = [entry, *self._load_raw()][:MAX_BENCH_HISTORY]
+        _write_private_json(self.path, {"entries": updated})
+        return entry
+
+    def clear(self):
+        if self.path.exists():
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Return HTTP 301/302/303/307/308 responses directly instead of following captive redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class TCPOptimizerEngine:
     """Thread-safe diagnostic, remediation, and sysctl tuning engine."""
 
-    def __init__(self, snapshot_manager=None, baseline_path=None):
+    def __init__(self, snapshot_manager=None, baseline_path=None, profiles_path=None, history_path=None):
         self.snapshots = snapshot_manager or SnapshotManager()
         self.baseline_path = Path(baseline_path) if baseline_path is not None else DEFAULT_BASELINE_PATH
+        self.profiles = NetworkProfileManager(path=profiles_path)
+        self.bench_history = BenchmarkHistoryManager(path=history_path)
         self._lock = threading.Lock()
         self.baseline_data = self._load_persisted_baseline()
         self._gw_cache = (0.0, None, None)  # (monotonic_ts, gw_ip, gw_iface)
@@ -890,6 +1093,95 @@ class TCPOptimizerEngine:
             self._services_cache = (time.monotonic(), result)
         return list(result)
 
+    def get_current_network_signature(self, services=None):
+        """
+        Build a stable identity for the currently active network route so
+        per-network profiles and benchmark history rows attach to the right link.
+        """
+        svc_list = services if services is not None else self.list_services_with_details()
+        gw_ip, gw_iface = self._get_cached_gateway(max_age=10.0)
+        primary_svc = (
+            next((s for s in svc_list if s.get("primary")), None)
+            or next((s for s in svc_list if s.get("active")), None)
+            or (svc_list[0] if svc_list else None)
+        )
+        svc_name = primary_svc["name"] if primary_svc else None
+        dev = gw_iface or (primary_svc.get("device") if primary_svc else None)
+        clean_gw = (gw_ip or "").split("%", 1)[0]
+
+        gw_hw = None
+        if clean_gw and ":" not in clean_gw:
+            ok_arp, arp_out, _ = run(["arp", "-n", clean_gw], timeout=2)
+            if ok_arp and arp_out:
+                m_mac = re.search(r"\bat\s+([0-9a-fA-F:]{11,17})\b", arp_out)
+                if m_mac and m_mac.group(1) != "(incomplete)":
+                    gw_hw = m_mac.group(1).lower()
+
+        fp_anchor = gw_hw or clean_gw or "offline"
+        fingerprint = f"{svc_name or 'net'}|{dev or ''}|{fp_anchor}"
+        if svc_name and clean_gw:
+            label = f"{svc_name} · {clean_gw}{f' ({dev})' if dev else ''}"
+        elif svc_name:
+            label = f"{svc_name}{f' ({dev})' if dev else ''}"
+        elif dev:
+            label = dev
+        else:
+            label = "Offline"
+
+        profiles = self.profiles.list_profiles()
+        matched = next((p for p in profiles if p.get("fingerprint") == fingerprint), None)
+        return {
+            "service": svc_name,
+            "interface": dev,
+            "gateway_ip": clean_gw or None,
+            "gateway_hw": gw_hw,
+            "fingerprint": fingerprint,
+            "label": label,
+            "matched_profile": matched.get("name") if matched else None,
+            "matched_profile_id": matched.get("id") if matched else None,
+        }
+
+    def get_menu_bar_status(self):
+        """Fast status summary polled by the native macOS NSStatusItem menu bar companion."""
+        net_sig = self.get_current_network_signature()
+        if self.is_measuring:
+            return {
+                "status": "OK",
+                "badge": "Testing",
+                "headline": "Running diagnostics…",
+                "network_label": net_sig["label"],
+                "matched_profile": net_sig["matched_profile"],
+            }
+        p = self.pulse()
+        inet_ms = p.get("inet_ms")
+        gw_ms = p.get("gw_ms")
+        if inet_ms is None and gw_ms is None:
+            status = "ERROR"
+            badge = "Offline"
+            headline = "No ICMP reachability"
+        elif inet_ms is None:
+            status = "WARNING"
+            badge = f"{round(gw_ms)} ms"
+            headline = f"Upstream unreachable (gateway {gw_ms:.1f} ms)"
+        elif inet_ms > 90.0 or (gw_ms is not None and gw_ms > 25.0):
+            status = "WARNING"
+            badge = f"! {round(inet_ms)} ms"
+            headline = f"Elevated latency · {inet_ms:.1f} ms"
+        else:
+            status = "OK"
+            badge = f"{round(inet_ms)} ms"
+            headline = f"Path healthy · {inet_ms:.1f} ms"
+
+        return {
+            "status": status,
+            "badge": badge,
+            "headline": headline,
+            "network_label": net_sig["label"],
+            "matched_profile": net_sig["matched_profile"],
+            "gw_ms": gw_ms,
+            "inet_ms": inet_ms,
+        }
+
     def get_full_state(self, force_refresh=False):
         with ThreadPoolExecutor(max_workers=3) as pool:
             f_sys = pool.submit(read_all_tcp_sysctls)
@@ -904,6 +1196,7 @@ class TCPOptimizerEngine:
             {"key": k, "value": v}
             for k, v in format_benchmark_findings(b_metrics)
         ]
+        net_sig = self.get_current_network_signature(services=services)
 
         return {
             "app_version": APP_VERSION,
@@ -914,10 +1207,14 @@ class TCPOptimizerEngine:
             "macos_defaults": MACOS_DEFAULTS,
             "sysctls": sysctls,
             "services": services,
+            "network": net_sig,
+            "network_profiles": self.profiles.list_profiles(),
             "persistence": persistence,
             "snapshot": self.snapshots.summary(),
             "baseline_findings": baseline_findings,
             "baseline_timestamp": self.baseline_data.get("timestamp") if self.baseline_data else None,
+            "baseline_network": self.baseline_data.get("network") if self.baseline_data else None,
+            "benchmark_history": self.bench_history.list_entries(),
         }
 
     def _capture_snapshot_before_change(self, reason):
@@ -1244,13 +1541,77 @@ class TCPOptimizerEngine:
         )
         return report, "networksetup -listnetworkserviceorder ; scutil --proxy ; scutil --nc list"
 
+    def collect_captive_portal(self, sysctls=None, cancel_event=None):
+        probe_url = "http://captive.apple.com/hotspot-detect.html"
+        cmd = f"GET {probe_url}"
+        if cancel_event and cancel_event.is_set():
+            return parse_captive_portal_output(None, err="Cancelled", probe_url=probe_url), cmd
+
+        services = self.list_services_with_details()
+        primary = (
+            next((s for s in services if s.get("primary")), None)
+            or next((s for s in services if s.get("active")), None)
+            or (services[0] if services else None)
+        )
+        static_dns = (primary.get("dns_raw_list") if primary else None) or []
+
+        opener = build_opener(_NoRedirectHandler())
+        req = UrlRequest(probe_url, headers={"User-Agent": "CaptiveNetworkSupport-1.0 wispr"})
+        t0 = time.monotonic()
+        status_code = None
+        body = ""
+        headers = {}
+        err_msg = ""
+        try:
+            with opener.open(req, timeout=3.5) as resp:
+                status_code = getattr(resp, "status", 200)
+                headers = dict(resp.headers.items())
+                body = resp.read(4096).decode("utf-8", errors="replace")
+        except HTTPError as http_err:
+            status_code = http_err.code
+            headers = dict(http_err.headers.items()) if http_err.headers else {}
+            try:
+                body = http_err.read(2048).decode("utf-8", errors="replace")
+            finally:
+                http_err.close()
+        except URLError as url_err:
+            err_msg = str(url_err.reason or url_err)
+        except Exception as exc:
+            err_msg = str(exc)
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        report = parse_captive_portal_output(
+            status_code=status_code,
+            body=body,
+            headers=headers,
+            err=err_msg,
+            static_dns=static_dns,
+            probe_url=probe_url,
+            elapsed_ms=elapsed_ms,
+        )
+        return report, cmd
+
+    def collect_traceroute(self, sysctls=None, cancel_event=None):
+        target = "1.1.1.1"
+        cmd_list = ["traceroute", "-n", "-q", "3", "-w", "1", "-m", "16", target]
+        cmd_str = " ".join(cmd_list)
+        ok, out, err = run(
+            cmd_list,
+            timeout=25,
+            cancel_event=cancel_event,
+            proc_registry=self._active_procs,
+        )
+        return parse_traceroute_output(ok, out, err, target=target, cmd=cmd_str), cmd_str
+
     def run_check_by_name(self, name):
         dispatch = {
             "wifi": self.collect_wifi,
             "ifconfig": self.collect_ifconfig,
             "services": self.collect_services,
+            "captive": self.collect_captive_portal,
             "dns": self.collect_dns,
             "ping": self.collect_ping,
+            "traceroute": self.collect_traceroute,
             "pmtud": self.collect_pmtud,
             "tcp_stats": self.collect_tcp_stats,
             "networkquality": self.collect_networkquality,
@@ -1269,7 +1630,7 @@ class TCPOptimizerEngine:
     def stream_all_checks(self, include_networkquality=True):
         """
         Generator yielding streaming event dicts:
-        - Phase 1: Single batch `sysctl` + shared `ifconfig`, then 7 fast checks
+        - Phase 1: Single batch `sysctl` + shared `ifconfig`, then 8 fast checks
           concurrently so they complete in ~1.5–2.5s without saturating the link.
         - Phase 2: `networkQuality -v` afterward so throughput saturation never
           skews ping/DNS latency measurements.
@@ -1286,7 +1647,7 @@ class TCPOptimizerEngine:
             }
             yield {
                 "type": "status",
-                "message": f"Running parallel link, DNS, ping, and MTU checks (0/{total})",
+                "message": f"Running parallel link, portal, DNS, ping, and MTU checks (0/{total})",
                 "total": total,
             }
 
@@ -1296,6 +1657,7 @@ class TCPOptimizerEngine:
             fast_jobs = {
                 "ifconfig": lambda: self.collect_ifconfig(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
                 "services": lambda: self.collect_services(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
+                "captive": lambda: self.collect_captive_portal(sysctls=sysctls, cancel_event=cancel_ev),
                 "dns": lambda: self.collect_dns(sysctls=sysctls, cancel_event=cancel_ev),
                 "ping": lambda: self.collect_ping(sysctls=sysctls, cancel_event=cancel_ev),
                 "pmtud": lambda: self.collect_pmtud(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
@@ -1376,7 +1738,7 @@ class TCPOptimizerEngine:
             if include_networkquality and not cancel_ev.is_set():
                 yield {
                     "type": "status",
-                    "message": "Running networkQuality throughput & responsiveness test (8/8, ~20–30s)",
+                    "message": f"Running networkQuality throughput & responsiveness test ({total}/{total}, ~20–30s)",
                     "total": total,
                 }
                 nq_rep, nq_cmd = self.collect_networkquality(sysctls=sysctls, cancel_event=cancel_ev)
@@ -1457,17 +1819,24 @@ class TCPOptimizerEngine:
                     summary="Baseline measurement was cancelled.",
                 )
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            payload = {"timestamp": ts, "metrics": metrics}
+            net_sig = self.get_current_network_signature()
+            payload = {"timestamp": ts, "network": net_sig["label"], "metrics": metrics}
             with self._lock:
                 self.baseline_data = payload if metrics else None
             if metrics:
                 _write_private_json(self.baseline_path, payload)
+                self.bench_history.append_entry(
+                    label="Baseline",
+                    network=net_sig["label"],
+                    metrics=metrics,
+                    timestamp=ts,
+                )
             findings = format_benchmark_findings(metrics)
             return DiagnosticReport(
                 title="Baseline Benchmark Saved",
                 status="OK" if metrics else "WARNING",
                 summary=(
-                    f"Baseline captured at {ts}. Apply fixes or profiles, then run comparison."
+                    f"Baseline captured at {ts} on {net_sig['label']}. Apply fixes or profiles, then run comparison."
                     if metrics
                     else "No benchmark metrics could be captured."
                 ),
@@ -1487,6 +1856,24 @@ class TCPOptimizerEngine:
                 pass
         return True, "Cleared saved benchmark baseline."
 
+    def select_baseline_from_history(self, entry_id):
+        entry = self.bench_history.get_entry(entry_id)
+        if not entry or not entry.get("metrics"):
+            return False, "Benchmark history entry not found."
+        payload = {
+            "timestamp": entry.get("timestamp"),
+            "network": entry.get("network"),
+            "metrics": dict(entry["metrics"]),
+        }
+        with self._lock:
+            self.baseline_data = payload
+        _write_private_json(self.baseline_path, payload)
+        return True, f"Selected {entry.get('timestamp')} ({entry.get('network')}) as active baseline."
+
+    def clear_benchmark_history(self):
+        self.bench_history.clear()
+        return True, "Cleared benchmark history."
+
     def compare_to_baseline(self):
         with self._lock:
             baseline = dict(self.baseline_benchmark) if self.baseline_benchmark else None
@@ -1497,9 +1884,123 @@ class TCPOptimizerEngine:
             after = self.collect_benchmark_suite(cancel_event=cancel_ev)
             if cancel_ev.is_set():
                 raise ValueError("Comparison run cancelled.")
+            if after:
+                net_sig = self.get_current_network_signature()
+                self.bench_history.append_entry(
+                    label="Post-change",
+                    network=net_sig["label"],
+                    metrics=after,
+                )
             return compare_benchmarks(baseline, after)
         finally:
             self._end_diag_op()
+
+    # ------------------------------------------------------------------ #
+    # Per-Network Profiles (DNS + MTU + Sysctl Preset in One Batch)
+    # ------------------------------------------------------------------ #
+    def save_network_profile(self, payload):
+        net_sig = self.get_current_network_signature()
+        bind_current = bool(payload.get("bind_current", True))
+        svc, _ = self._resolve_target_service(payload.get("service"))
+
+        dns_mode = payload.get("dns_mode", "current")
+        if dns_mode == "keep":
+            dns_servers = None
+        elif dns_mode == "current":
+            dns_servers = (svc.get("dns_raw_list") if svc else None) or ["Empty"]
+        elif isinstance(payload.get("dns_servers"), list):
+            dns_servers = payload["dns_servers"]
+        else:
+            dns_servers = None
+
+        mtu_val = payload.get("mtu")
+        if mtu_val == "current":
+            mtu_val = svc.get("mtu_int") if svc else None
+        elif mtu_val in ("keep", "", None):
+            mtu_val = None
+
+        preset = payload.get("preset")
+        sysctls = None
+        if preset == "current":
+            preset = None
+            live = read_all_tcp_sysctls()
+            sysctls = {k: int(v) for k, v in live.items() if v is not None and str(v).isdigit()}
+        elif preset in ("keep", ""):
+            preset = None
+
+        try:
+            entry = self.profiles.save_profile(
+                name=payload.get("name", ""),
+                fingerprint=net_sig["fingerprint"] if bind_current else None,
+                network_label=net_sig["label"] if bind_current else "Any network",
+                service=svc["name"] if svc else None,
+                preset=preset,
+                sysctls=sysctls,
+                dns_servers=dns_servers,
+                mtu=mtu_val,
+                profile_id=payload.get("id"),
+            )
+            return True, f"Saved network profile '{entry['name']}'.", entry
+        except (TypeError, ValueError) as exc:
+            return False, str(exc), None
+
+    def apply_network_profile(self, profile_id):
+        prof = self.profiles.get_profile(profile_id)
+        if not prof:
+            return False, "Network profile not found."
+
+        svc, services = self._resolve_target_service(prof.get("service"))
+        live_sys = read_all_tcp_sysctls()
+        cmds = []
+        summary_parts = []
+
+        target_sys = None
+        if prof.get("preset") in PRESETS:
+            target_sys = PRESETS[prof["preset"]] if PRESETS[prof["preset"]] is not None else MACOS_DEFAULTS
+        elif isinstance(prof.get("sysctls"), dict):
+            target_sys = prof["sysctls"]
+
+        if target_sys:
+            diff = prepare_sysctl_diff(target_sys, current_sysctls=live_sys)
+            for k, v in diff.items():
+                cmds.append(f"(sysctl -w {k}={int(v)} >/dev/null 2>&1 || true)")
+            if diff:
+                summary_parts.append(f"{len(diff)} sysctl key{'s' if len(diff) != 1 else ''}")
+
+        if svc and prof.get("dns_servers"):
+            dns_args = " ".join(shlex.quote(s) for s in prof["dns_servers"])
+            cmds.append(
+                f"networksetup -setdnsservers {shlex.quote(svc['name'])} {dns_args} && "
+                "(dscacheutil -flushcache >/dev/null 2>&1; killall -HUP mDNSResponder >/dev/null 2>&1 || true)"
+            )
+            dns_label = "DHCP DNS" if prof["dns_servers"] == ["Empty"] else ", ".join(prof["dns_servers"][:2])
+            summary_parts.append(dns_label)
+
+        if svc and prof.get("mtu"):
+            mtu_int = int(prof["mtu"])
+            mss = max(512, min(1460, mtu_int - 40))
+            cmds.append(f"networksetup -setMTU {shlex.quote(svc['name'])} {mtu_int}")
+            cmds.append(f"(sysctl -w net.inet.tcp.mssdflt={mss} >/dev/null 2>&1 || true)")
+            summary_parts.append(f"MTU {mtu_int}")
+
+        if not cmds:
+            return True, f"Settings in '{prof['name']}' already match active configuration."
+
+        self.snapshots.save(
+            reason=f"Apply network profile: {prof['name']}",
+            sysctls=live_sys,
+            services_detail=services,
+        )
+        ok, out, err = run_privileged(" ; ".join(cmds))
+        self.invalidate_caches()
+        if not ok:
+            return False, err or out or f"Failed to apply network profile '{prof['name']}'."
+        return True, f"Applied profile '{prof['name']}' ({', '.join(summary_parts)})."
+
+    def delete_network_profile(self, profile_id):
+        if self.profiles.delete_profile(profile_id):
+            return True, "Deleted network profile."
+        return False, "Network profile not found."
 
     # ------------------------------------------------------------------ #
     # Tuning, Quick Fixes & Persistence Actions
@@ -1785,7 +2286,7 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
     Create a loopback-only `ThreadingHTTPServer` guarded by a per-session
     `X-Session-Token` header and `Origin` verification.
     """
-    token = session_token or secrets.token_urlsafe(32)
+    token = session_token or os.environ.get("TCP_OPTIMIZER_TOKEN") or secrets.token_urlsafe(32)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1871,6 +2372,8 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 self._send_json(HTTPStatus.OK, {"ok": True, "hop": engine.probe_path()})
             elif path == "/api/pulse":
                 self._send_json(HTTPStatus.OK, {"ok": True, **engine.pulse()})
+            elif path == "/api/menu-status":
+                self._send_json(HTTPStatus.OK, {"ok": True, **engine.get_menu_bar_status()})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown API endpoint."})
 
@@ -1931,6 +2434,38 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                     self._send_json(HTTPStatus.OK, {"ok": True, "bdp": rec})
                 except (TypeError, ValueError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/sqm":
+                try:
+                    rec = calculate_sqm_recommendation(
+                        body.get("downlink_mbps", 300),
+                        body.get("uplink_mbps", 30),
+                        idle_ms=body.get("idle_ms"),
+                        loaded_ms=body.get("loaded_ms"),
+                        link_type=body.get("link_type", "ethernet"),
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "sqm": rec})
+                except (TypeError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/profiles/save":
+                ok, msg, prof = engine.save_network_profile(body)
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "profile": prof, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/profiles/apply":
+                ok, msg = engine.apply_network_profile(body.get("id", ""))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state(force_refresh=True)})
+                return
+
+            if path == "/api/profiles/delete":
+                ok, msg = engine.delete_network_profile(body.get("id", ""))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
                 return
 
             if path == "/api/preset":
@@ -2010,10 +2545,21 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 self._send_json(HTTPStatus.OK, {"ok": ok, "message": msg, "state": engine.get_full_state()})
                 return
 
+            if path == "/api/benchmark/select-baseline":
+                ok, msg = engine.select_baseline_from_history(body.get("id", ""))
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/benchmark/clear-history":
+                ok, msg = engine.clear_benchmark_history()
+                self._send_json(HTTPStatus.OK, {"ok": ok, "message": msg, "state": engine.get_full_state()})
+                return
+
             if path == "/api/benchmark/compare":
                 try:
                     rep = engine.compare_to_baseline()
-                    self._send_json(HTTPStatus.OK, {"ok": True, "report": rep.to_dict()})
+                    self._send_json(HTTPStatus.OK, {"ok": True, "report": rep.to_dict(), "state": engine.get_full_state()})
                 except ValueError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
@@ -2100,7 +2646,7 @@ def parse_args(argv=None):
     )
     parser.add_argument("--cli", action="store_true", help="Run diagnostics in terminal and exit.")
     parser.add_argument("--full", action="store_true", help="Include networkQuality saturation test in --cli mode.")
-    parser.add_argument("--check", choices=CHECK_SEQUENCE, help="Run a single check in --cli mode.")
+    parser.add_argument("--check", choices=ALL_CHECK_IDS, help="Run a single check in --cli mode.")
     parser.add_argument("--raw", action="store_true", help="Include raw CLI output in --cli text reports.")
     parser.add_argument("--json", action="store_true", help="Emit JSON output in --cli mode.")
     parser.add_argument("--browser", action="store_true", help="Open UI in default browser instead of native WKWebView.")
@@ -2115,7 +2661,7 @@ def main(argv=None):
         sys.exit(run_cli(args))
 
     engine = TCPOptimizerEngine()
-    server, _ = create_http_server(engine, host="127.0.0.1", port=args.port)
+    server, srv_token = create_http_server(engine, host="127.0.0.1", port=args.port)
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
 
@@ -2128,7 +2674,7 @@ def main(argv=None):
             while srv_thread.is_alive():
                 time.sleep(0.5)
         else:
-            mode, host_proc = launch_ui(url, prefer_browser=args.browser)
+            mode, host_proc = launch_ui(url, prefer_browser=args.browser, session_token=srv_token)
             if mode == "native" and host_proc is not None:
                 host_proc.wait()
             else:

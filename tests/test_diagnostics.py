@@ -14,12 +14,14 @@ sys.path.insert(0, str(project_root))
 from diagnostics import (
     DiagnosticReport,
     calculate_bdp_recommendation,
+    calculate_sqm_recommendation,
     clean_cli_output,
     compare_benchmarks,
     extract_benchmark_metrics,
     extract_default_gateway,
     format_benchmark_findings,
     format_benchmark_raw,
+    parse_captive_portal_output,
     parse_dns_output,
     parse_ifconfig_output,
     parse_network_services,
@@ -28,6 +30,7 @@ from diagnostics import (
     parse_pmtud_output,
     parse_service_order_output,
     parse_tcp_stats_output,
+    parse_traceroute_output,
     parse_wifi_output,
     synthesize_diagnostics,
 )
@@ -917,6 +920,89 @@ round-trip min/avg/max/stddev = 9.500/11.200/14.000/1.300 ms
         self.assertIn("Interfaces + MTU", syn_warn["headline"])
         self.assertIn("100baseTX", syn_warn["headline"])
         self.assertEqual(len(syn_warn["actions"]), 1)
+
+    # ------------------------------------------------------------------ #
+    # v2.2.0 Tests: Router SQM, Captive Portal & Hop-by-Hop Traceroute
+    # ------------------------------------------------------------------ #
+    def test_calculate_sqm_recommendation_grades_and_framing(self):
+        clean = calculate_sqm_recommendation(500, 50, idle_ms=12.0, loaded_ms=20.0, link_type="ethernet")
+        self.assertEqual(clean["severity"], "minimal")
+        self.assertEqual(clean["download_shaper_mbps"], 450.0)
+        self.assertEqual(clean["upload_shaper_mbps"], 45.0)
+        self.assertEqual(clean["overhead_bytes"], 44)
+        self.assertEqual(clean["cake_keyword"], "ethernet")
+
+        severe_cable = calculate_sqm_recommendation(300, 20, idle_ms=15.0, loaded_ms=340.0, link_type="docsis")
+        self.assertEqual(severe_cable["severity"], "severe")
+        self.assertEqual(severe_cable["download_shaper_mbps"], 255.0)  # 85% ceiling for severe bloat
+        self.assertEqual(severe_cable["upload_shaper_mbps"], 17.0)
+        self.assertEqual(severe_cable["overhead_bytes"], 18)
+        self.assertEqual(severe_cable["cake_keyword"], "docsis")
+
+    def test_captive_portal_parser_clean_redirect_and_static_dns_block(self):
+        # 1. Unrestricted Apple CNA response
+        ok_rep = parse_captive_portal_output(
+            200,
+            "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>",
+            headers={"Content-Type": "text/html"},
+            static_dns=["1.1.1.1"],
+            elapsed_ms=42.0,
+        )
+        self.assertEqual(ok_rep.status, "OK")
+        self.assertFalse(ok_rep.meta["captive_detected"])
+
+        # 2. Hotel HTTP 302 redirect while custom DNS is configured -> offers DHCP DNS bypass
+        redir_rep = parse_captive_portal_output(
+            302,
+            "",
+            headers={"Location": "http://wifi.hotel.example/login"},
+            static_dns=["1.1.1.1", "1.0.0.1"],
+        )
+        self.assertEqual(redir_rep.status, "WARNING")
+        self.assertTrue(redir_rep.meta["captive_detected"])
+        self.assertEqual(redir_rep.meta["portal_url"], "http://wifi.hotel.example/login")
+        self.assertEqual(redir_rep.actions[0]["id"], "set_dns")
+        self.assertEqual(redir_rep.actions[0]["servers"], ["Empty"])
+
+        # 3. DNS resolution blocked under static DNS -> warns about captive/firewall DNS block
+        dns_blk = parse_captive_portal_output(
+            None,
+            err="nodename nor servname provided, or not known",
+            static_dns=["8.8.8.8"],
+        )
+        self.assertEqual(dns_blk.status, "WARNING")
+        self.assertTrue(dns_blk.meta.get("dns_suspect"))
+        self.assertEqual(dns_blk.actions[0]["servers"], ["Empty"])
+
+    def test_traceroute_parser_ignores_benign_transit_icmp_filtering_and_detects_persistent_loss(self):
+        # 1. Intermediate Hop 3 drops ICMP TTL-expired (* * *), but final Hop 4 has 0% loss -> OK!
+        benign_trace = """
+traceroute to 1.1.1.1 (1.1.1.1), 16 hops max, 52 byte packets
+ 1  10.0.0.1  2.100 ms  1.900 ms  2.000 ms
+ 2  96.120.10.1  9.400 ms  10.100 ms  9.800 ms
+ 3  * * *
+ 4  1.1.1.1  12.200 ms  11.800 ms  12.000 ms
+        """
+        rep_ok = parse_traceroute_output(True, benign_trace, "", target="1.1.1.1")
+        self.assertEqual(rep_ok.status, "OK")
+        self.assertEqual(len(rep_ok.issues), 0)
+        self.assertEqual(len(rep_ok.meta["hops"]), 4)
+        self.assertEqual(rep_ok.meta["hops"][0]["zone"], "Local LAN")
+        self.assertEqual(rep_ok.meta["hops"][2]["ip"], "*")
+        self.assertEqual(rep_ok.meta["hops"][3]["zone"], "Destination")
+
+        # 2. Real packet loss beginning at Hop 2 (ISP Access) and persisting through Destination
+        lossy_trace = """
+traceroute to 1.1.1.1 (1.1.1.1), 16 hops max, 52 byte packets
+ 1  192.168.1.1  1.800 ms  2.000 ms  1.900 ms
+ 2  96.120.10.1  14.000 ms  *  15.200 ms
+ 3  68.86.90.5  22.100 ms  *  *
+ 4  1.1.1.1  24.000 ms  *  25.000 ms
+        """
+        rep_loss = parse_traceroute_output(True, lossy_trace, "", target="1.1.1.1")
+        self.assertIn(rep_loss.status, ("WARNING", "ERROR"))
+        issue_text = " ".join(d for _, d in rep_loss.issues)
+        self.assertIn("begins at Hop 2 (96.120.10.1 — ISP Access)", issue_text)
 
 
 if __name__ == "__main__":

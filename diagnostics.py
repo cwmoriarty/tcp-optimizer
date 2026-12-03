@@ -491,6 +491,7 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
     dl_val = float(dl_match.group(1)) if dl_match else None
     dl_unit = dl_match.group(2) if dl_match else "Mbps"
 
+    ul_mbps = _to_mbps(ul_val, ul_unit)
     dl_mbps = _to_mbps(dl_val, dl_unit)
 
     # Responsiveness
@@ -562,9 +563,23 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
     if idle_ms is not None:
         findings.append(("Idle Latency", f"{idle_ms:.1f} ms{f' ({idle_rpm} RPM)' if idle_rpm else ''}"))
 
+    sqm_rec = None
+    if dl_mbps is not None and ul_mbps is not None:
+        sqm_rec = calculate_sqm_recommendation(dl_mbps, ul_mbps, idle_ms=idle_ms, loaded_ms=resp_ms)
+
     if idle_ms is not None and resp_ms is not None:
         bloat_ms = resp_ms - idle_ms
         findings.append(("Bufferbloat Delta", f"+{bloat_ms:.1f} ms additional delay under saturation"))
+        if sqm_rec and (resp_rating in ("Low", "Medium") or bloat_ms >= 30.0):
+            findings.append((
+                "Router SQM Target",
+                f"Download {sqm_rec['download_shaper_mbps']} Mbps / Upload {sqm_rec['upload_shaper_mbps']} Mbps (CAKE)"
+            ))
+    elif sqm_rec and resp_rating in ("Low", "Medium"):
+        findings.append((
+            "Router SQM Target",
+            f"Download {sqm_rec['download_shaper_mbps']} Mbps / Upload {sqm_rec['upload_shaper_mbps']} Mbps (CAKE)"
+        ))
 
     if test_ep:
         findings.append(("Test Endpoint", test_ep))
@@ -668,13 +683,14 @@ def parse_networkquality_output(ok, out, err, cmd="", sysctls=None):
         actions=actions,
         meta={
             "downlink_mbps": dl_mbps,
-            "uplink_mbps": _to_mbps(ul_val, ul_unit),
+            "uplink_mbps": ul_mbps,
             "resp_rating": resp_rating,
             "resp_rpm": resp_rpm,
             "resp_ms": resp_ms,
             "idle_ms": idle_ms,
             "interface": test_iface,
             "endpoint": test_ep,
+            "sqm": sqm_rec,
         },
     )
 
@@ -2021,11 +2037,450 @@ def calculate_bdp_recommendation(bandwidth_mbps, rtt_ms):
     }
 
 
+def calculate_sqm_recommendation(
+    downlink_mbps,
+    uplink_mbps,
+    idle_ms=None,
+    loaded_ms=None,
+    link_type="ethernet",
+):
+    """
+    Compute router Smart Queue Management (SQM / CAKE / FQ-CoDel) shaper targets
+    and packet-framing overhead settings to eliminate upstream/downstream bufferbloat.
+    """
+    dl = max(1.0, min(100000.0, float(downlink_mbps)))
+    ul = max(0.5, min(100000.0, float(uplink_mbps)))
+
+    bloat_ms = None
+    if idle_ms is not None and loaded_ms is not None:
+        bloat_ms = max(0.0, float(loaded_ms) - float(idle_ms))
+
+    if bloat_ms is None:
+        severity = "unmeasured"
+        grade = "Unmeasured"
+    elif bloat_ms < 15.0:
+        severity = "minimal"
+        grade = "A (Minimal bloat)"
+    elif bloat_ms < 60.0:
+        severity = "moderate"
+        grade = "B (Moderate bloat)"
+    elif bloat_ms < 200.0:
+        severity = "high"
+        grade = "C (High bloat)"
+    else:
+        severity = "severe"
+        grade = "D (Severe bufferbloat)"
+
+    # Severe bloat on variable-rate cable/wireless links benefits from 85% ceiling;
+    # standard links use 90% so the router's CAKE/FQ-CoDel queue owns the bottleneck.
+    factor = 0.85 if severity == "severe" else 0.90
+    dl_shaper = round(dl * factor, 1)
+    ul_shaper = round(ul * factor, 1)
+
+    framing_table = {
+        "ethernet": {"overhead_bytes": 44, "cake_keyword": "ethernet", "label": "Fiber / Ethernet ONT"},
+        "docsis": {"overhead_bytes": 18, "cake_keyword": "docsis", "label": "Cable Modem (DOCSIS)"},
+        "pppoe": {"overhead_bytes": 34, "cake_keyword": "pppoe-ptm", "label": "PPPoE Fiber / VDSL"},
+        "wireless": {"overhead_bytes": 0, "cake_keyword": "raw", "label": "Fixed Wireless / 5G / Satellite"},
+    }
+    framing = framing_table.get(str(link_type).lower(), framing_table["ethernet"])
+    pct_label = int(round(factor * 100))
+
+    return {
+        "downlink_mbps": round(dl, 1),
+        "uplink_mbps": round(ul, 1),
+        "bloat_ms": round(bloat_ms, 1) if bloat_ms is not None else None,
+        "severity": severity,
+        "grade": grade,
+        "headroom_pct": 100 - pct_label,
+        "download_shaper_mbps": dl_shaper,
+        "upload_shaper_mbps": ul_shaper,
+        "download_shaper_kbps": int(round(dl_shaper * 1000)),
+        "upload_shaper_kbps": int(round(ul_shaper * 1000)),
+        "overhead_bytes": framing["overhead_bytes"],
+        "cake_keyword": framing["cake_keyword"],
+        "link_label": framing["label"],
+        "rationale": (
+            f"Shape router SQM (CAKE / FQ-CoDel) to {dl_shaper:g} Mbps down / {ul_shaper:g} Mbps up "
+            f"({pct_label}% of measured capacity, overhead {framing['overhead_bytes']} B `{framing['cake_keyword']}`) "
+            "so packets queue in your router's fair scheduler instead of oversized modem buffers."
+        ),
+    }
+
+
+def parse_captive_portal_output(
+    status_code,
+    body="",
+    headers=None,
+    err="",
+    static_dns=None,
+    probe_url="http://captive.apple.com/hotspot-detect.html",
+    elapsed_ms=None,
+):
+    """
+    Evaluate Apple Captive Network Assistant (`captive.apple.com`) HTTP probe
+    to detect hotel, café, or airline captive portals and static-DNS sign-in blocks.
+    """
+    hdrs = headers or {}
+    static_list = [s for s in (static_dns or []) if s and s != "Empty"]
+    dns_mode_str = f"Custom ({', '.join(static_list[:2])})" if static_list else "DHCP automatic"
+
+    raw_lines = [f"Probe URL: {probe_url}", f"Active DNS Mode: {dns_mode_str}"]
+    if status_code is not None:
+        raw_lines.append(f"HTTP Status: {status_code}")
+    for hk, hv in list(hdrs.items())[:8]:
+        if hk.lower() in ("location", "server", "content-type", "cache-control"):
+            raw_lines.append(f"{hk}: {hv}")
+    if body:
+        snippet = re.sub(r"\s+", " ", body.strip())[:280]
+        raw_lines.append(f"Body Snippet: {snippet}")
+    if err:
+        raw_lines.append(f"Error: {err}")
+    raw = "\n".join(raw_lines)
+
+    findings = [("DNS Resolver Mode", dns_mode_str)]
+    if elapsed_ms is not None and status_code is not None:
+        findings.append(("Probe Latency", f"{elapsed_ms:.0f} ms"))
+
+    issues = []
+    recommendations = []
+    actions = []
+
+    if status_code == 200 and "Success" in (body or ""):
+        findings.insert(0, ("Portal State", "Unrestricted internet (no captive portal)"))
+        return DiagnosticReport(
+            title="Captive Portal Check",
+            status="OK",
+            summary="Direct internet HTTP connectivity verified with no captive portal intercept.",
+            findings=findings,
+            raw=raw,
+            meta={"captive_detected": False, "portal_url": None, "static_dns": bool(static_list)},
+        )
+
+    location = hdrs.get("Location") or hdrs.get("location")
+    if status_code is not None:
+        portal_target = location or probe_url
+        findings.insert(0, ("Portal State", f"Captive portal intercept (HTTP {status_code})"))
+        if location:
+            findings.append(("Login Redirect", location))
+
+        if static_list:
+            issues.append((
+                "WARNING",
+                f"Captive portal login required while custom DNS ({', '.join(static_list[:2])}) is active. "
+                "Public Wi-Fi networks often require their local DHCP DNS server to load the sign-in page."
+            ))
+            recommendations.append(
+                "Temporarily switch DNS to DHCP automatic, complete Wi-Fi sign-in in your browser, then restore your preferred DNS."
+            )
+            actions.append({
+                "id": "set_dns",
+                "servers": ["Empty"],
+                "label": "Use DHCP DNS for portal login",
+            })
+        else:
+            issues.append((
+                "WARNING",
+                f"Captive portal intercept detected ({portal_target}). Network traffic is gated until you sign in."
+            ))
+            recommendations.append(
+                "Open http://captive.apple.com in Safari or your default browser to complete network sign-in."
+            )
+
+        return DiagnosticReport(
+            title="Captive Portal Check",
+            status="WARNING",
+            summary="Captive portal login required before full internet access is available.",
+            findings=findings,
+            issues=issues,
+            recommendations=recommendations,
+            raw=raw,
+            actions=actions,
+            meta={"captive_detected": True, "portal_url": portal_target, "static_dns": bool(static_list)},
+        )
+
+    # status_code is None -> connection or DNS failure
+    err_l = (err or "").lower()
+    dns_blocked_hint = any(
+        tok in err_l
+        for tok in ("nodename nor servname", "name or service not known", "gaierror", "nxdomain", "timed out", "timeout")
+    )
+    if static_list and dns_blocked_hint:
+        findings.insert(0, ("Portal State", "Probe unreachable with static DNS"))
+        issues.append((
+            "WARNING",
+            f"HTTP connectivity probe failed while static DNS ({', '.join(static_list[:2])}) is active ({err or 'timeout'}). "
+            "On hotel, café, or guest Wi-Fi, firewalls frequently block external DNS on port 53."
+        ))
+        recommendations.append(
+            "Switch DNS to DHCP automatic to test whether a local captive portal or DNS firewall is blocking external resolvers."
+        )
+        actions.append({
+            "id": "set_dns",
+            "servers": ["Empty"],
+            "label": "Switch to DHCP DNS",
+        })
+        return DiagnosticReport(
+            title="Captive Portal Check",
+            status="WARNING",
+            summary="Connectivity probe failed under static DNS (possible captive portal or DNS block).",
+            findings=findings,
+            issues=issues,
+            recommendations=recommendations,
+            raw=raw,
+            actions=actions,
+            meta={"captive_detected": False, "dns_suspect": True, "portal_url": None, "static_dns": True},
+        )
+
+    findings.insert(0, ("Portal State", "Unreachable"))
+    issues.append(("ERROR", f"Unable to reach {probe_url}: {err or 'connection failed'}"))
+    recommendations.append("Verify Wi-Fi or Ethernet link status and default gateway reachability.")
+    return DiagnosticReport(
+        title="Captive Portal Check",
+        status="ERROR",
+        summary="HTTP connectivity check failed.",
+        findings=findings,
+        issues=issues,
+        recommendations=recommendations,
+        raw=raw,
+        meta={"captive_detected": False, "portal_url": None, "static_dns": bool(static_list)},
+    )
+
+
+def _is_private_hop_ip(ip):
+    """Return True if `ip` is RFC1918, CGNAT, or IPv6 link-local/ULA."""
+    if not ip or ip == "*":
+        return False
+    low = ip.lower()
+    if low.startswith(("10.", "192.168.", "169.254.", "fe80:", "fc", "fd")):
+        return True
+    m172 = re.match(r"^172\.(\d+)\.", ip)
+    if m172 and 16 <= int(m172.group(1)) <= 31:
+        return True
+    return False
+
+
+def parse_traceroute_output(ok, out, err, target="1.1.1.1", cmd=""):
+    """
+    Parse `traceroute -n -q 3 -w 1` output into hop-by-hop RTT, latency jump,
+    and persistent packet-loss telemetry (distinguishing real downstream loss
+    from benign transit ICMP TTL rate-limiting).
+    """
+    raw = (out if out else err) or ""
+    if not out and not ok:
+        return DiagnosticReport(
+            title="Route Hops (Traceroute)",
+            status="ERROR",
+            summary=f"Failed to trace route to {target}.",
+            issues=[("ERROR", err or "traceroute command failed")],
+            raw=raw,
+        )
+
+    raw_hops = []
+    current_hop = None
+
+    for line in (out or "").splitlines():
+        if line.strip().lower().startswith("traceroute to "):
+            continue
+        m_hop = re.match(r"^\s*(\d+)\s+(.+)$", line)
+        if m_hop:
+            if current_hop is not None:
+                raw_hops.append(current_hop)
+            current_hop = {
+                "hop": int(m_hop.group(1)),
+                "segments": [m_hop.group(2).strip()],
+            }
+        elif current_hop is not None and line.startswith("   ") and line.strip():
+            current_hop["segments"].append(line.strip())
+
+    if current_hop is not None:
+        raw_hops.append(current_hop)
+
+    if not raw_hops:
+        return DiagnosticReport(
+            title="Route Hops (Traceroute)",
+            status="ERROR",
+            summary=f"No route hops captured toward {target}.",
+            issues=[("ERROR", err or "No hop responses returned by traceroute.")],
+            raw=raw,
+        )
+
+    hops = []
+    prev_avg = None
+
+    for item in raw_hops:
+        hop_num = item["hop"]
+        combined = " ".join(item["segments"])
+
+        # Remove parenthesized annotations if any and extract RTTs + timeouts
+        rtts = [float(x) for x in re.findall(r"([\d\.]+)\s*ms\b", combined)]
+        # Strip `<num> ms` phrases before counting standalone `*` timeouts or IP tokens
+        stripped = re.sub(r"[\d\.]+\s*ms\b", " ", combined)
+        # Also remove `!H`, `!N`, `!X` ICMP unreachable annotations
+        stripped = re.sub(r"![A-Z0-9]*", " ", stripped)
+        stars = re.findall(r"(?:^|\s)\*(?=\s|$)", stripped)
+
+        ips = []
+        for tok in stripped.split():
+            if tok == "*":
+                continue
+            cand = tok.strip("(),")
+            if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", cand) or (":" in cand and re.match(r"^[0-9a-fA-F:%]+$", cand)):
+                if cand not in ips:
+                    ips.append(cand)
+
+        primary_ip = ips[0] if ips else "*"
+        received = len(rtts)
+        timeouts = len(stars)
+        sent = max(1, received + timeouts)
+        loss_pct = round((timeouts / sent) * 100.0, 1) if received > 0 else 100.0
+
+        if rtts:
+            min_ms = round(min(rtts), 2)
+            avg_ms = round(sum(rtts) / len(rtts), 2)
+            max_ms = round(max(rtts), 2)
+            delta_ms = round(avg_ms - prev_avg, 2) if prev_avg is not None else round(avg_ms, 2)
+            prev_avg = avg_ms
+        else:
+            min_ms = avg_ms = max_ms = delta_ms = None
+
+        if primary_ip == target:
+            zone = "Destination"
+        elif hop_num == 1 or _is_private_hop_ip(primary_ip):
+            zone = "Local LAN"
+        elif hop_num <= 3:
+            zone = "ISP Access"
+        else:
+            zone = "Transit"
+
+        hops.append({
+            "hop": hop_num,
+            "ip": primary_ip,
+            "extra_ips": ips[1:],
+            "zone": zone,
+            "sent": sent,
+            "received": received,
+            "loss_pct": loss_pct,
+            "min_ms": min_ms,
+            "avg_ms": avg_ms,
+            "max_ms": max_ms,
+            "delta_ms": delta_ms,
+        })
+
+    responding_hops = [h for h in hops if h["avg_ms"] is not None]
+    reached_dest = any(h["ip"] == target for h in hops)
+    dest_hop = next((h for h in reversed(hops) if h["ip"] == target), responding_hops[-1] if responding_hops else hops[-1])
+
+    findings = [
+        ("Target Destination", f"{target} ({'Reached' if reached_dest else 'Incomplete path'})"),
+        ("Total Hops Inspected", f"{len(hops)} ({len(responding_hops)} responding)"),
+    ]
+    if dest_hop and dest_hop["avg_ms"] is not None:
+        findings.append((
+            "End-to-End Hop RTT",
+            f"{dest_hop['avg_ms']:.1f} ms avg ({dest_hop['loss_pct']:.0f}% loss at hop {dest_hop['hop']})"
+        ))
+
+    issues = []
+    recommendations = []
+
+    if not responding_hops:
+        return DiagnosticReport(
+            title="Route Hops (Traceroute)",
+            status="ERROR",
+            summary=f"All traceroute probes to {target} timed out.",
+            findings=findings,
+            issues=[("ERROR", "Every hop returned * (ICMP/UDP outbound probes blocked or link offline).")],
+            recommendations=["Run Gateway + Internet Ping to check whether basic ICMP echo is permitted."],
+            raw=raw,
+            meta={"hops": hops, "target": target, "reached_destination": False},
+        )
+
+    # 1. Distinguish real persistent packet loss from benign intermediate ICMP deprioritization
+    filtered_mid = [h for h in hops[:-1] if h["loss_pct"] > 0]
+    if dest_hop["loss_pct"] > 0 and dest_hop["ip"] != "*":
+        # Walk backward from dest_hop to find the earliest contiguous hop where loss started
+        onset = dest_hop
+        dest_idx = hops.index(dest_hop)
+        for idx in range(dest_idx - 1, -1, -1):
+            if hops[idx]["loss_pct"] > 0 and hops[idx]["ip"] != "*":
+                onset = hops[idx]
+            else:
+                break
+        sev = "ERROR" if dest_hop["loss_pct"] >= 34.0 else "WARNING"
+        issues.append((
+            sev,
+            f"Persistent packet loss ({dest_hop['loss_pct']:.0f}% at destination) begins at Hop {onset['hop']} "
+            f"({onset['ip']} — {onset['zone']})."
+        ))
+        if onset["hop"] == 1:
+            recommendations.append("Packet loss starts at Hop 1 (your local router/Wi-Fi). Check Wi-Fi band/signal or Ethernet cabling.")
+        elif onset["hop"] <= 3:
+            recommendations.append("Packet loss starts on your ISP first-mile node (Hops 2–3). Inspect modem signal levels or share this hop table with ISP support.")
+        else:
+            recommendations.append("Packet loss begins on an upstream transit/peering link beyond your home network.")
+    elif filtered_mid:
+        findings.append((
+            "ICMP Rate-Limited Hops",
+            f"{len(filtered_mid)} transit hop(s) omitted TTL replies while final destination had 0% loss (normal)"
+        ))
+
+    # 2. Pinpoint largest hop-to-hop latency jump
+    hop1 = next((h for h in hops if h["hop"] == 1 and h["avg_ms"] is not None), None)
+    if hop1 and hop1["avg_ms"] > 20.0:
+        issues.append((
+            "WARNING",
+            f"High Hop 1 Local Latency ({hop1['avg_ms']:.1f} ms to {hop1['ip']}). Delay originates between this Mac and your local router."
+        ))
+        recommendations.append("Switch from 2.4 GHz to 5/6 GHz Wi-Fi or test over wired Ethernet.")
+
+    later_jumps = [h for h in responding_hops if h["hop"] > 1 and h["delta_ms"] is not None]
+    if later_jumps:
+        biggest = max(later_jumps, key=lambda h: h["delta_ms"])
+        findings.append((
+            "Largest Hop Step",
+            f"+{biggest['delta_ms']:.1f} ms at Hop {biggest['hop']} ({biggest['ip']} · {biggest['zone']})"
+        ))
+        if biggest["delta_ms"] >= 40.0 and (dest_hop["avg_ms"] or 0) > 75.0:
+            issues.append((
+                "WARNING",
+                f"Large latency jump (+{biggest['delta_ms']:.1f} ms) at Hop {biggest['hop']} ({biggest['ip']} — {biggest['zone']})."
+            ))
+            recommendations.append(
+                "High upstream hop latency reflects ISP routing or geographic distance rather than local macOS socket settings."
+            )
+
+    status = _derive_status(issues)
+    if status == "OK":
+        summary = (
+            f"Clean {len(hops)}-hop path to {target} ({dest_hop['avg_ms']:.1f} ms end-to-end, 0% destination loss)."
+            if dest_hop["avg_ms"] is not None
+            else f"Traced {len(hops)} hops toward {target}."
+        )
+    else:
+        summary = f"Path anomaly detected along {len(hops)}-hop route to {target}."
+
+    return DiagnosticReport(
+        title="Route Hops (Traceroute)",
+        status=status,
+        summary=summary,
+        findings=findings,
+        issues=issues,
+        recommendations=recommendations,
+        raw=raw,
+        meta={
+            "hops": hops,
+            "target": target,
+            "reached_destination": reached_dest,
+        },
+    )
+
+
 def synthesize_diagnostics(report_dicts):
     """
     Synthesize a list of `DiagnosticReport.to_dict()` objects into a single
     prioritized root-cause summary Ordered from physical link -> routing ->
-    MTU/DNS -> router queue -> kernel stack.
+    captive portal -> MTU/DNS -> router queue -> kernel stack.
     """
     if not report_dicts:
         return None
@@ -2034,7 +2489,6 @@ def synthesize_diagnostics(report_dicts):
 
     # Determine if wired Ethernet is active so a disconnected Wi-Fi radio isn't
     # misreported as a problem on docked Macs or Mac desktops.
-    if_rep = by_title.get("Interfaces + MTU")
     wifi_rep = by_title.get("Wi-Fi Link Info")
     ping_rep = by_title.get("Gateway + Internet Ping")
     wired_active = False
@@ -2055,6 +2509,8 @@ def synthesize_diagnostics(report_dicts):
         "Service Order + Proxies",
         "Wi-Fi Link Info",
         "Gateway + Internet Ping",
+        "Route Hops (Traceroute)",
+        "Captive Portal Check",
         "Path MTU Discovery",
         "DNS Lookup",
         "Network Quality Test",
@@ -2104,7 +2560,9 @@ def synthesize_diagnostics(report_dicts):
     nq_meta = (by_title.get("Network Quality Test") or {}).get("meta") or {}
     ping_meta = (by_title.get("Gateway + Internet Ping") or {}).get("meta") or {}
     measured_bw = nq_meta.get("downlink_mbps")
+    measured_ul = nq_meta.get("uplink_mbps")
     measured_rtt = nq_meta.get("idle_ms") or ((ping_meta.get("inet_stats") or {}).get("avg"))
+    measured_loaded = nq_meta.get("resp_ms")
 
     if primary_issue:
         short_issue = primary_issue.split(". ", 1)[0].rstrip(".")
@@ -2122,7 +2580,7 @@ def synthesize_diagnostics(report_dicts):
             perf_bits.append(f"{measured_rtt:.1f} ms base RTT")
         perf_suffix = f" ({', '.join(perf_bits)})" if perf_bits else ""
         headline = f"No misconfigurations or physical bottlenecks detected across {len(report_dicts)} check{'s' if len(report_dicts) != 1 else ''}{perf_suffix}"
-        detail = "Link negotiation, routing order, MTU, DNS lookup, and ICMP reachability are healthy."
+        detail = "Link negotiation, routing order, captive portal check, MTU, DNS lookup, and ICMP reachability are healthy."
 
     return {
         "status": status,
@@ -2131,7 +2589,9 @@ def synthesize_diagnostics(report_dicts):
         "counts": counts,
         "actions": actions[:4],
         "measured_downlink_mbps": measured_bw,
+        "measured_uplink_mbps": measured_ul,
         "measured_rtt_ms": measured_rtt,
+        "measured_loaded_ms": measured_loaded,
     }
 
 
