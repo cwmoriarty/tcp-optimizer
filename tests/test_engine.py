@@ -22,7 +22,9 @@ sys.path.insert(0, str(project_root))
 
 import tcp_optimizer
 from tcp_optimizer import (
+    IncidentLogManager,
     MACOS_DEFAULTS,
+    ScopedHelperServer,
     SnapshotManager,
     TCPOptimizerEngine,
     _build_ping_cmd,
@@ -31,6 +33,8 @@ from tcp_optimizer import (
     order_sysctl_writes,
     parse_batch_sysctl_output,
     prepare_sysctl_diff,
+    send_helper_request,
+    validate_helper_operation,
 )
 from ui import render_app_html
 
@@ -217,11 +221,17 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         self.baseline_file = Path(self.tmp.name) / "baseline.json"
         self.profiles_file = Path(self.tmp.name) / "profiles.json"
         self.history_file = Path(self.tmp.name) / "history.json"
+        self.incidents_file = Path(self.tmp.name) / "incidents.json"
+        self.settings_file = Path(self.tmp.name) / "settings.json"
+        self.helper_sock_file = Path(self.tmp.name) / "absent-helper.sock"
         self.engine = TCPOptimizerEngine(
             snapshot_manager=SnapshotManager(path=Path(self.tmp.name) / "snap.json"),
             baseline_path=self.baseline_file,
             profiles_path=self.profiles_file,
             history_path=self.history_file,
+            incidents_path=self.incidents_file,
+            settings_path=self.settings_file,
+            helper_sock_path=self.helper_sock_file,
         )
         self.engine.get_current_network_signature = lambda services=None: {
             "service": "Wi-Fi",
@@ -235,7 +245,7 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         }
         # Stub out live OS subprocess calls on the engine so tests run fast on macOS & Linux CI
         self.engine.get_full_state = lambda force_refresh=False: {
-            "app_version": "2.2.0",
+            "app_version": "2.3.0",
             "is_macos": True,
             "platform_version": "15.0",
             "tcp_keys": tcp_optimizer.TCP_KEYS,
@@ -245,6 +255,10 @@ class TestLoopbackServerAndUI(unittest.TestCase):
             "services": [{"name": "Wi-Fi", "device": "en0", "enabled": True, "active": True, "primary": True, "port": "Wi-Fi", "dns": "1.1.1.1", "dns_raw_list": ["1.1.1.1"], "mtu": "1500 bytes", "mtu_int": 1500}],
             "network": self.engine.get_current_network_signature(),
             "network_profiles": self.engine.profiles.list_profiles(),
+            "helper": self.engine.get_helper_status(),
+            "settings": dict(self.engine.settings),
+            "incidents": self.engine.incidents.list_recent(hours=24)[:50],
+            "incident_summary": self.engine.incidents.summary_24h(),
             "persistence": {"installed": False, "legacy": False, "profile": None, "path": "", "detail": ""},
             "snapshot": None,
             "baseline_findings": [],
@@ -321,7 +335,7 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         with urlopen(req_ok, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(data["ok"])
-            self.assertEqual(data["state"]["app_version"], "2.2.0")
+            self.assertEqual(data["state"]["app_version"], "2.3.0")
 
     def test_api_bdp_cancel_and_persistent_baseline_lifecycle(self):
         headers = {
@@ -496,6 +510,193 @@ class TestLoopbackServerAndUI(unittest.TestCase):
         self.assertIn("tok&quot;en", rendered)
         self.assertNotIn("</script><script>alert(1)", rendered)
         self.assertIn("<\\/script>", rendered)
+
+    def test_scoped_helper_server_socket_roundtrip_and_strict_allowlist(self):
+        # Validate strict allowlist rejections raise ValueError before touching sockets
+        with self.assertRaises(ValueError):
+            validate_helper_operation({"verb": "exec_shell", "cmd": "id"})
+        with self.assertRaises(ValueError):
+            validate_helper_operation({"verb": "set_sysctls", "values": {"kern.hostname": 1}})
+        with self.assertRaises(ValueError):
+            validate_helper_operation({"verb": "set_mtu", "service": "Wi-Fi", "mtu": 100})
+        with self.assertRaises(ValueError):
+            validate_helper_operation({"verb": "set_dns", "service": "Wi-Fi", "servers": ["1.1.1.1; rm -rf /"]})
+
+        recorded_cmds = []
+
+        def fake_exec(cmd_argv):
+            recorded_cmds.append(list(cmd_argv))
+            return True, "", ""
+
+        # Use /tmp directly so AF_UNIX sun_path stays well under macOS's 104-byte cap
+        with tempfile.TemporaryDirectory(prefix="tcpopt-", dir="/tmp") as sock_dir:
+            sock_path = Path(sock_dir) / "helper.sock"
+            srv = ScopedHelperServer(sock_path, allowed_uid=os.getuid(), executor=fake_exec)
+            srv.start_background()
+            try:
+                ping_res = send_helper_request(sock_path, {"verb": "ping"}, timeout=2.0)
+                self.assertIsNotNone(ping_res)
+                self.assertTrue(ping_res["ok"])
+                self.assertEqual(ping_res["version"], tcp_optimizer.APP_VERSION)
+
+                batch_res = send_helper_request(
+                    sock_path,
+                    {
+                        "verb": "batch",
+                        "ops": [
+                            {"verb": "set_sysctls", "values": {"net.inet.tcp.delayed_ack": 0}},
+                            {"verb": "set_dns", "service": "Wi-Fi", "servers": ["1.1.1.1"]},
+                            {"verb": "set_mtu", "service": "Wi-Fi", "mtu": 1420, "sync_mss": True},
+                        ],
+                    },
+                    timeout=3.0,
+                )
+                self.assertTrue(batch_res["ok"])
+                self.assertIn(["/usr/sbin/sysctl", "-w", "net.inet.tcp.delayed_ack=0"], recorded_cmds)
+                self.assertIn(["/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "1.1.1.1"], recorded_cmds)
+                self.assertIn(["/usr/sbin/networksetup", "-setMTU", "Wi-Fi", "1420"], recorded_cmds)
+                self.assertIn(["/usr/sbin/sysctl", "-w", "net.inet.tcp.mssdflt=1380"], recorded_cmds)
+
+                bad_res = send_helper_request(
+                    sock_path,
+                    {"verb": "batch", "ops": [{"verb": "set_sysctls", "values": {"kern.maxproc": 9999}}]},
+                    timeout=2.0,
+                )
+                self.assertFalse(bad_res["ok"])
+                self.assertIn("Unsupported sysctl key", bad_res["error"])
+            finally:
+                srv.stop()
+
+    def test_incident_log_manager_transitions_and_http_endpoints(self):
+        import time
+
+        headers = {
+            "X-Session-Token": self.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        mgr = self.engine.incidents
+        base_ts = time.time() - 30.0
+        # Baseline healthy sample
+        self.assertIsNone(mgr.observe_sample(2.0, 12.0, network_label="en0 · 10.0.0.1", now_ts=base_ts))
+        # Upstream outage transition
+        outage = mgr.observe_sample(2.2, None, network_label="en0 · 10.0.0.1", now_ts=base_ts + 4.0)
+        self.assertIsNotNone(outage)
+        self.assertEqual(outage["severity"], "ERROR")
+        self.assertEqual(outage["kind"], "upstream_outage")
+        # Staying in outage does not spam duplicate rows
+        self.assertIsNone(mgr.observe_sample(2.3, None, network_label="en0 · 10.0.0.1", now_ts=base_ts + 8.0))
+
+        # Recovery 10s later records outage duration
+        rec = mgr.observe_sample(2.0, 11.2, network_label="en0 · 10.0.0.1", now_ts=base_ts + 14.0)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["kind"], "recovered")
+        self.assertIn("10s", rec["headline"])
+
+        # High-latency hysteresis: spike -> 92 ms stays in HIGH_LATENCY -> 50 ms recovers
+        spike = mgr.observe_sample(2.0, 140.0, network_label="en0 · 10.0.0.1", now_ts=base_ts + 18.0)
+        self.assertIsNotNone(spike)
+        self.assertEqual(spike["kind"], "latency_spike")
+        self.assertIsNone(mgr.observe_sample(2.0, 92.0, network_label="en0 · 10.0.0.1", now_ts=base_ts + 20.0))
+        rec2 = mgr.observe_sample(2.0, 50.0, network_label="en0 · 10.0.0.1", now_ts=base_ts + 24.0)
+        self.assertIsNotNone(rec2)
+        self.assertEqual(rec2["kind"], "recovered")
+
+        # GET /api/incidents
+        req_get = Request(f"{self.base_url}/api/incidents", headers=headers)
+        with urlopen(req_get, timeout=5) as resp:
+            inc_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(inc_res["ok"])
+            self.assertEqual(len(inc_res["incidents"]), 4)
+            self.assertEqual(inc_res["summary"]["outages"], 1)
+            self.assertEqual(inc_res["summary"]["warnings"], 1)
+
+        # POST /api/incidents/clear
+        req_clr = Request(f"{self.base_url}/api/incidents/clear", data=b"{}", headers=headers, method="POST")
+        with urlopen(req_clr, timeout=5) as resp:
+            clr_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(clr_res["ok"])
+        self.assertEqual(len(self.engine.incidents.list_recent(hours=24)), 0)
+
+    def test_route_change_auto_switch_captive_guard_and_settings(self):
+        headers = {
+            "X-Session-Token": self.token,
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        }
+        executed = []
+
+        def fake_exec(cmd_argv):
+            executed.append(list(cmd_argv))
+            return True, "", ""
+
+        with tempfile.TemporaryDirectory(prefix="tcpopt-", dir="/tmp") as sock_dir:
+            sock_path = Path(sock_dir) / "helper.sock"
+            srv = ScopedHelperServer(sock_path, allowed_uid=os.getuid(), executor=fake_exec)
+            srv.start_background()
+            try:
+                self.engine.helper_sock_path = sock_path
+                prof = self.engine.profiles.save_profile(
+                    name="Hotel Wi-Fi",
+                    fingerprint="Wi-Fi|en0|11:22:33:44:55:66",
+                    network_label="Wi-Fi · 172.16.0.1 (en0)",
+                    service="Wi-Fi",
+                    preset="Low-Latency / Gaming",
+                    dns_servers=["1.1.1.1"],
+                    auto_apply=True,
+                )
+                fake_services = [
+                    {"name": "Wi-Fi", "device": "en0", "primary": True, "active": True, "dns_raw_list": ["Empty"], "mtu_int": 1500}
+                ]
+                self.engine.get_current_network_signature = lambda services=None: {
+                    "service": "Wi-Fi",
+                    "interface": "en0",
+                    "gateway_ip": "172.16.0.1",
+                    "gateway_hw": "11:22:33:44:55:66",
+                    "fingerprint": "Wi-Fi|en0|11:22:33:44:55:66",
+                    "label": "Wi-Fi · 172.16.0.1 (en0)",
+                    "matched_profile": prof["name"],
+                    "matched_profile_id": prof["id"],
+                }
+
+                # 1. Captive portal active -> static DNS must be skipped while sysctls still apply via helper
+                captive_rep = tcp_optimizer.DiagnosticReport(
+                    title="Captive Portal Check",
+                    status="WARNING",
+                    summary="Captive portal detected.",
+                    meta={"captive_detected": True, "portal_url": "http://portal.hotel.example/login"},
+                )
+                with mock.patch.object(self.engine, "list_services_with_details", return_value=fake_services), \
+                     mock.patch.object(tcp_optimizer, "read_all_tcp_sysctls", return_value={k: str(v) for k, v in MACOS_DEFAULTS.items()}), \
+                     mock.patch.object(self.engine, "collect_captive_portal", return_value=(captive_rep, "http")):
+                    req_rc = Request(
+                        f"{self.base_url}/api/network/route-changed",
+                        data=json.dumps({"trigger": "nwpath"}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urlopen(req_rc, timeout=5) as resp:
+                        rc_res = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(rc_res["ok"])
+                        self.assertTrue(rc_res["switched"])
+                        self.assertTrue(rc_res["captive_skipped_dns"])
+
+                self.assertFalse(any("-setdnsservers" in c for c in executed))
+                self.assertTrue(any("net.inet.tcp.delayed_ack=0" in " ".join(c) for c in executed))
+
+                # 2. POST /api/settings toggles auto_switch_profiles
+                req_set = Request(
+                    f"{self.base_url}/api/settings",
+                    data=json.dumps({"auto_switch_profiles": False}).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                with urlopen(req_set, timeout=5) as resp:
+                    set_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(set_res["ok"])
+                    self.assertFalse(set_res["state"]["settings"]["auto_switch_profiles"])
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":

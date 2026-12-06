@@ -24,6 +24,7 @@ from diagnostics import (
     parse_captive_portal_output,
     parse_dns_output,
     parse_ifconfig_output,
+    parse_nettop_output,
     parse_network_services,
     parse_networkquality_output,
     parse_ping_output,
@@ -1003,6 +1004,66 @@ traceroute to 1.1.1.1 (1.1.1.1), 16 hops max, 52 byte packets
         self.assertIn(rep_loss.status, ("WARNING", "ERROR"))
         issue_text = " ".join(d for _, d in rep_loss.issues)
         self.assertIn("begins at Hop 2 (96.120.10.1 — ISP Access)", issue_text)
+
+    # ------------------------------------------------------------------ #
+    # v2.3.0 Tests: Per-Process Bandwidth & Retransmission Inspector
+    # ------------------------------------------------------------------ #
+    def test_nettop_parser_live_delta_dotted_names_upload_hog_and_retx(self):
+        # Sample 1 -> Sample 2 (1 second apart):
+        # - Dropbox.1842 uploads +1,250,000 B/s = 10.0 Mbps (upload hog >= 5 Mbps)
+        # - io.tailscale.ip.50097 has 6.0% TCP retransmissions on 10 MB sent
+        # - Safari.412 downloads +250,000 B/s = 2.0 Mbps (healthy)
+        sample = "\n".join([
+            ",bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,",
+            "Dropbox.1842,500000,10000000,0,0,10000,",
+            "io.tailscale.ip.50097,2000000,10000000,0,0,600000,",
+            "Safari.412,3000000,200000,0,0,0,",
+            ",bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,",
+            "Dropbox.1842,520000,11250000,0,0,12000,",
+            "io.tailscale.ip.50097,2010000,10050000,0,0,603000,",
+            "Safari.412,3250000,210000,0,0,0,",
+        ])
+        rep = parse_nettop_output(True, sample, "", interval_sec=1.0, cmd="nettop -P -x -L 2 -s 1")
+        self.assertEqual(rep.status, "WARNING")
+        procs = rep.meta.get("processes", [])
+        self.assertEqual(len(procs), 3)
+
+        by_name = {p["name"]: p for p in procs}
+        self.assertIn("io.tailscale.ip", by_name)
+        self.assertEqual(by_name["io.tailscale.ip"]["pid"], 50097)
+        self.assertAlmostEqual(by_name["Dropbox"]["up_mbps"], 10.0, places=1)
+        self.assertAlmostEqual(by_name["Safari"]["down_mbps"], 2.0, places=1)
+        self.assertGreaterEqual(by_name["io.tailscale.ip"]["retx_pct"], 5.0)
+
+        issue_text = " ".join(desc for _, desc in rep.issues)
+        self.assertIn("Dropbox", issue_text)
+        self.assertIn("uploading", issue_text)
+        self.assertIn("io.tailscale.ip", issue_text)
+        self.assertIn("retransmission", issue_text)
+
+        # Verify synthesis surfaces Local App Traffic (nettop) above TCP stack warnings
+        syn = synthesize_diagnostics([
+            {
+                "title": "TCP Stack + Interface Stats",
+                "status": "WARNING",
+                "summary": "Stack note.",
+                "issues": [{"severity": "WARNING", "description": "Minor stack warning."}],
+            },
+            rep.to_dict(),
+        ])
+        self.assertEqual(syn["status"], "WARNING")
+        self.assertIn("Local App Traffic (nettop)", syn["headline"])
+
+    def test_nettop_parser_quiet_link_is_healthy(self):
+        sample = "\n".join([
+            ",bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,",
+            "mDNSResponder.310,12000,8000,0,0,0,",
+            ",bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,",
+            "mDNSResponder.310,12400,8200,0,0,0,",
+        ])
+        rep = parse_nettop_output(True, sample, "", interval_sec=1.0)
+        self.assertEqual(rep.status, "OK")
+        self.assertEqual(len(rep.issues), 0)
 
 
 if __name__ == "__main__":

@@ -6,9 +6,9 @@ Modern macOS auto-tunes TCP send and receive socket windows for most connections
 
 ## Features
 
-- **Overview & Menu Bar Companion** — 4-hop live path strip (`This Mac` → `Local gateway` → `Internet` → `DNS resolver`), optional 2-second ICMP round-trip, jitter, and loss waveform monitor, live `sysctl` comparison table, and a native macOS `NSStatusItem` menu bar item showing real-time RTT and route status.
-- **Diagnostics & Hop-by-Hop Pinpointing** — Runs fast link, interface/MTU, service priority, captive portal, DNS, gateway/internet ping, Path MTU Discovery (`ping -D`), and `netstat` socket checks concurrently into fixed display slots first, followed by `networkQuality -v` saturation testing. Includes an on-demand MTR-style **Route Hops (`traceroute -n`)** table that separates benign transit ICMP rate-limiting from persistent packet loss, plus an **Executive Path Diagnosis** verdict, **Issues only** filtering, and Markdown report export.
-- **Captive Portal Safety & Per-Network Profiles** — Detects hotel, café, and airline captive portals (`captive.apple.com`) before static DNS blocks sign-in pages, offers one-click DHCP DNS bypass, and saves named per-network profiles (`~/.config/tcp-optimizer/network_profiles.json`) matching your active route signature to apply DNS, MTU, and `sysctl` presets in one batch.
+- **Overview, Menu Bar Companion & 24-Hour Incident Log** — 4-hop live path strip (`This Mac` → `Local gateway` → `Internet` → `DNS resolver`), optional 2-second ICMP round-trip, jitter, and loss waveform monitor, a 24-hour outage and latency incident log (`~/.config/tcp-optimizer/incidents.json`) with ISP Markdown export, live `sysctl` comparison table, and a native macOS `NSStatusItem` menu bar companion with optional `UNUserNotificationCenter` dropout banners.
+- **Diagnostics, Local App Traffic & Hop-by-Hop Pinpointing** — Runs fast link, interface/MTU, service priority, per-process live bandwidth and TCP retransmission inspection (`nettop`), captive portal, DNS, gateway/internet ping, Path MTU Discovery (`ping -D`), and `netstat` socket checks concurrently into fixed display slots first, followed by `networkQuality -v` saturation testing. Includes an on-demand MTR-style **Route Hops (`traceroute -n`)** table that separates benign transit ICMP rate-limiting from persistent packet loss, plus an **Executive Path Diagnosis** verdict, **Issues only** filtering, and Markdown report export.
+- **Automatic Profile Switching, Captive Portal Safety & Scoped Helper** — Detects hotel, café, and airline captive portals (`captive.apple.com`) before static DNS blocks sign-in pages, saves named per-network profiles (`~/.config/tcp-optimizer/network_profiles.json`) matching your active route signature, and watches route transitions via macOS `NWPathMonitor`. Installing the optional root-owned scoped privileged helper (`/usr/local/sbin/tcpoptimizer-helper` on `/var/run/tcpoptimizer/helper.sock`, `0600` + `LOCAL_PEERCRED` UID verification, strict JSON allowlist with `shell=False`) switches matched profiles automatically and eliminates repeated password prompts while pausing static DNS whenever a captive portal is active.
 - **Kernel Tuning, BDP & Router SQM Advisors** — Apply validated profiles (`Balanced Gigabit`, `High-Throughput / Large Downloads`, `Low-Latency / Gaming`, `macOS Default`) with a live diff preview, calculate socket buffer ceilings with the **Bandwidth-Delay Product (BDP) Advisor**, compute router **Smart Queue Management (`CAKE` / `FQ-CoDel`)** shaper speeds (~85–90% of measured capacity) to eliminate bufferbloat, edit individual `sysctl` keys with bidirectional `kern.ipc.maxsockbuf` ordering, and manage the boot `LaunchDaemon` (`com.cwmoriarty.tcpoptimizer`).
 - **Benchmark & Persistent History** — Capture pre-change baselines (`~/.config/tcp-optimizer/baseline.json`) and up to 30 timestamped historical runs tagged by network (`~/.config/tcp-optimizer/benchmark_history.json`), select any past run as your comparison baseline, and verify throughput and latency deltas.
 - **Rollback History** — Before any privileged `sysctl`, DNS, MTU, or service-order change, current settings are recorded in a bounded 10-entry snapshot history (`~/.config/tcp-optimizer/snapshots.json`, `0600` permissions) for selective restoration.
@@ -47,24 +47,27 @@ Keyboard shortcuts inside the app:
 - `⌘R`: Run all diagnostic checks
 - `⌘P`: Probe network path
 
-## Standalone `.app` & `.dmg` Packaging
+## Standalone Universal `.app` & `.dmg` Packaging
 
-Build a signed native `dist/TCP Optimizer.app` bundle (with `Icon.icns` and embedded menu bar host, zero `pip` or Xcode project dependencies):
+Build a signed native Universal (`arm64` + `x86_64`) `dist/TCP Optimizer.app` bundle (with `Icon.icns` and embedded menu bar host, zero `pip` or Xcode project dependencies):
 
 ```bash
 ./scripts/build_app.sh
 ```
 
-Include a compressed `dist/TCP-Optimizer-2.2.0.dmg` drag-to-Applications disk image:
+Include a compressed `dist/TCP-Optimizer-2.3.0.dmg` drag-to-Applications disk image (and optionally embed a relocatable Python runtime so clean Macs never trigger an Xcode Command Line Tools prompt):
 
 ```bash
 ./scripts/build_app.sh --dmg
+./scripts/build_app.sh --dmg --bundle-python /path/to/cpython-standalone.tar.gz
 ```
 
-For Developer ID signing with Hardened Runtime:
+For Developer ID signing, Hardened Runtime, and Apple notarization:
 
 ```bash
-APP_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/build_app.sh --dmg
+APP_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_PROFILE="your-notarytool-profile" \
+./scripts/notarize_app.sh
 ```
 
 ## Security & Safety Notes

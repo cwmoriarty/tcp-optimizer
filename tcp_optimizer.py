@@ -29,6 +29,8 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,7 @@ from diagnostics import (
     parse_captive_portal_output,
     parse_dns_output,
     parse_ifconfig_output,
+    parse_nettop_output,
     parse_network_services,
     parse_networkquality_output,
     parse_ping_output,
@@ -64,12 +67,18 @@ from diagnostics import (
 from ui import launch_ui, render_app_html
 
 APP_NAME = "TCP Optimizer"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 LAUNCH_DAEMON_LABEL = "com.cwmoriarty.tcpoptimizer"
 LEGACY_LAUNCH_DAEMON_LABEL = "com.punksm4ck.tcpoptimizer"
 LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LAUNCH_DAEMON_LABEL}.plist"
 LEGACY_LAUNCH_DAEMON_PATH = f"/Library/LaunchDaemons/{LEGACY_LAUNCH_DAEMON_LABEL}.plist"
 SCRIPT_INSTALL_PATH = "/usr/local/sbin/tcpoptimizer-apply.sh"
+
+HELPER_DAEMON_LABEL = "com.cwmoriarty.tcpoptimizer.helper"
+HELPER_DAEMON_PLIST = f"/Library/LaunchDaemons/{HELPER_DAEMON_LABEL}.plist"
+HELPER_BIN_PATH = "/usr/local/sbin/tcpoptimizer-helper"
+HELPER_SOCK_DIR = "/var/run/tcpoptimizer"
+DEFAULT_HELPER_SOCK = Path(f"{HELPER_SOCK_DIR}/helper.sock")
 
 CONFIG_DIR = Path.home() / ".config" / "tcp-optimizer"
 DEFAULT_SNAPSHOT_PATH = CONFIG_DIR / "snapshots.json"
@@ -77,9 +86,12 @@ LEGACY_SNAPSHOT_PATH = CONFIG_DIR / "last_snapshot.json"
 DEFAULT_BASELINE_PATH = CONFIG_DIR / "baseline.json"
 DEFAULT_PROFILES_PATH = CONFIG_DIR / "network_profiles.json"
 DEFAULT_BENCH_HISTORY_PATH = CONFIG_DIR / "benchmark_history.json"
+DEFAULT_INCIDENTS_PATH = CONFIG_DIR / "incidents.json"
+DEFAULT_SETTINGS_PATH = CONFIG_DIR / "settings.json"
 MAX_SNAPSHOT_HISTORY = 10
 MAX_NETWORK_PROFILES = 25
 MAX_BENCH_HISTORY = 30
+MAX_INCIDENTS = 200
 
 AIRPORT_BIN = (
     "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/"
@@ -92,6 +104,7 @@ CHECK_SEQUENCE = [
     "ifconfig",
     "services",
     "ping",
+    "nettop",
     "captive",
     "dns",
     "pmtud",
@@ -105,6 +118,7 @@ ALL_CHECK_IDS = [
     "ifconfig",
     "services",
     "ping",
+    "nettop",
     "traceroute",
     "captive",
     "dns",
@@ -719,7 +733,28 @@ class SnapshotManager:
         cmds.append("(dscacheutil -flushcache >/dev/null 2>&1; killall -HUP mDNSResponder >/dev/null 2>&1 || true)")
         return cmds
 
-    def restore(self, snapshot_id=None):
+    def build_restore_ops(self, snapshot, current_sysctls=None):
+        """Build allowlisted structured helper operations to restore `snapshot`."""
+        ops = []
+        sysctls = order_sysctl_writes(snapshot.get("sysctls") or {}, current_sysctls=current_sysctls)
+        if sysctls:
+            ops.append({"verb": "set_sysctls", "values": {k: int(v) for k, v in sysctls.items() if k in TCP_KEYS}})
+
+        for svc_name, cfg in (snapshot.get("services") or {}).items():
+            dns_list = cfg.get("dns_servers") or ["Empty"]
+            ops.append({"verb": "set_dns", "service": svc_name, "servers": [str(x) for x in dns_list]})
+            mtu_int = cfg.get("mtu")
+            if isinstance(mtu_int, int) and 576 <= mtu_int <= 9000:
+                ops.append({"verb": "set_mtu", "service": svc_name, "mtu": mtu_int})
+
+        order = snapshot.get("service_order") or []
+        if order:
+            ops.append({"verb": "order_services", "services": [str(n) for n in order]})
+
+        ops.append({"verb": "flush_dns"})
+        return ops
+
+    def restore(self, snapshot_id=None, helper_sock_path=None):
         snaps = self._load_all()
         if not snaps:
             return False, "No saved snapshot found to restore."
@@ -737,15 +772,643 @@ class SnapshotManager:
 
         snap = snaps[target_idx]
         live_sysctls = read_all_tcp_sysctls()
-        cmds = self.build_restore_commands(snap, current_sysctls=live_sysctls)
-        ok, out, err = run_privileged(" ; ".join(cmds))
-        if not ok:
-            return False, err or out or "Administrator authorization cancelled."
+        used_helper = False
+        if helper_sock_path:
+            ops = self.build_restore_ops(snap, current_sysctls=live_sysctls)
+            h_res = send_helper_request(helper_sock_path, {"verb": "batch", "ops": ops})
+            if h_res is not None:
+                used_helper = True
+                if not h_res.get("ok"):
+                    return False, h_res.get("error") or "Helper failed to restore snapshot."
+
+        if not used_helper:
+            cmds = self.build_restore_commands(snap, current_sysctls=live_sysctls)
+            ok, out, err = run_privileged(" ; ".join(cmds))
+            if not ok:
+                return False, err or out or "Administrator authorization cancelled."
 
         # Unwind snapshots up through the restored point while keeping older baselines intact
         remaining = snaps[target_idx + 1:]
         self._save_all(remaining)
         return True, f"Restored settings captured {snap.get('timestamp', 'earlier')}."
+
+
+# ---------------------------------------------------------------------------
+# Scoped Privileged Helper (AF_UNIX + LOCAL_PEERCRED + Strict Allowlist)
+# ---------------------------------------------------------------------------
+def _validate_service_name(name):
+    if not isinstance(name, str):
+        raise ValueError("Service name must be a string.")
+    clean = name.strip()
+    if not clean or len(clean) > 128 or any(ch in clean for ch in ("\x00", "\n", "\r")):
+        raise ValueError("Invalid network service name.")
+    return clean
+
+
+def validate_helper_operation(op, key_specs=None):
+    """
+    Validate a single structured helper operation dict and translate it into
+    an allowlisted list of `(argv_list, tolerate_error, label)` tuples.
+    Never constructs shell strings (`shell=False` execution only).
+    """
+    specs = key_specs or TCP_KEYS
+    if not isinstance(op, dict):
+        raise ValueError("Operation must be a JSON object.")
+    verb = op.get("verb")
+
+    if verb == "set_sysctls":
+        values = op.get("values")
+        if not isinstance(values, dict) or not values:
+            raise ValueError("set_sysctls requires a non-empty values mapping.")
+        plan = []
+        for k, raw_v in values.items():
+            if k not in specs:
+                raise ValueError(f"Unsupported sysctl key: {k}")
+            if isinstance(raw_v, bool):
+                raise ValueError(f"{k}: boolean not allowed.")
+            val = int(raw_v)
+            meta = specs[k]
+            if not (meta["min"] <= val <= meta["max"]):
+                raise ValueError(f"{k}: {val} outside allowed range {meta['min']}-{meta['max']}.")
+            plan.append((["/usr/sbin/sysctl", "-w", f"{k}={val}"], True, k))
+        return plan
+
+    if verb == "set_dns":
+        svc = _validate_service_name(op.get("service"))
+        servers = op.get("servers")
+        if not isinstance(servers, list) or not servers or len(servers) > 8:
+            raise ValueError("set_dns requires 1 to 8 resolver entries.")
+        clean_servers = []
+        for s in servers:
+            if not isinstance(s, str) or not re.match(r"^(Empty|[0-9a-fA-F:.]+)$", s):
+                raise ValueError(f"Invalid DNS server address: {s}")
+            clean_servers.append(s)
+        return [
+            (["/usr/sbin/networksetup", "-setdnsservers", svc, *clean_servers], False, f"dns:{svc}"),
+            (["/usr/bin/dscacheutil", "-flushcache"], True, "flush_cache"),
+            (["/usr/bin/killall", "-HUP", "mDNSResponder"], True, "hup_mdns"),
+        ]
+
+    if verb == "flush_dns":
+        return [
+            (["/usr/bin/dscacheutil", "-flushcache"], True, "flush_cache"),
+            (["/usr/bin/killall", "-HUP", "mDNSResponder"], True, "hup_mdns"),
+        ]
+
+    if verb == "set_mtu":
+        svc = _validate_service_name(op.get("service"))
+        raw_mtu = op.get("mtu")
+        if isinstance(raw_mtu, bool):
+            raise ValueError("Invalid MTU.")
+        mtu_int = int(raw_mtu)
+        if not (576 <= mtu_int <= 9000):
+            raise ValueError("MTU must be between 576 and 9000 bytes.")
+        plan = [(["/usr/sbin/networksetup", "-setMTU", svc, str(mtu_int)], False, f"mtu:{svc}")]
+        if op.get("sync_mss"):
+            mss = max(512, min(1460, mtu_int - 40))
+            plan.append((["/usr/sbin/sysctl", "-w", f"net.inet.tcp.mssdflt={mss}"], True, "net.inet.tcp.mssdflt"))
+        return plan
+
+    if verb == "renew_dhcp":
+        dev = op.get("device")
+        if not isinstance(dev, str) or not re.match(r"^en\d{1,2}$", dev):
+            raise ValueError(f"Invalid interface device for DHCP renewal: {dev}")
+        return [(["/usr/sbin/ipconfig", "set", dev, "DHCP"], False, f"dhcp:{dev}")]
+
+    if verb == "order_services":
+        svcs = op.get("services") or op.get("order")
+        if not isinstance(svcs, list) or not svcs or len(svcs) > 32:
+            raise ValueError("order_services requires a non-empty list of services.")
+        clean_svcs = [_validate_service_name(s) for s in svcs]
+        return [(["/usr/sbin/networksetup", "-ordernetworkservices", *clean_svcs], False, "order_services")]
+
+    raise ValueError(f"Unsupported helper verb: {verb}")
+
+
+def send_helper_request(sock_path, payload, timeout=15.0):
+    """
+    Send a JSON request over the scoped UNIX domain socket helper.
+    Returns parsed response dict, or `None` if the helper socket is unavailable.
+    """
+    path_str = str(sock_path)
+    if not path_str or not os.path.exists(path_str):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
+            cli.settimeout(timeout)
+            cli.connect(path_str)
+            cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            chunks = []
+            while True:
+                data = cli.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+                if b"\n" in data:
+                    break
+            raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+            return json.loads(raw) if raw else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+class ScopedHelperServer:
+    """
+    Local UNIX-socket privileged helper server. Validates peer UID via
+    macOS `LOCAL_PEERCRED` (plus `0600` socket permissions) and executes ONLY
+    validated allowlist operations with `shell=False`.
+    """
+
+    LOCAL_PEERCRED = 0x001
+
+    def __init__(self, sock_path, allowed_uid=None, executor=None):
+        self.sock_path = Path(sock_path)
+        self.allowed_uid = int(allowed_uid) if allowed_uid is not None else None
+        self.executor = executor or self._default_executor
+        self._stop = threading.Event()
+        self._sock = None
+
+    @staticmethod
+    def _default_executor(argv):
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=20, shell=False)
+        return p.returncode == 0, (p.stdout or "").strip(), (p.stderr or "").strip()
+
+    def _check_peer_uid(self, conn):
+        if self.allowed_uid is None:
+            return True
+        if sys.platform == "darwin":
+            try:
+                raw = conn.getsockopt(0, self.LOCAL_PEERCRED, 76)
+                _, cr_uid = struct.unpack("II", raw[:8])
+                return cr_uid in (0, self.allowed_uid)
+            except OSError:
+                return False
+        return True
+
+    def handle_payload(self, req):
+        if not isinstance(req, dict):
+            return {"ok": False, "error": "Request must be a JSON object."}
+        verb = req.get("verb")
+        if verb == "ping":
+            return {"ok": True, "version": APP_VERSION, "allowed_uid": self.allowed_uid}
+
+        if verb == "batch":
+            ops = req.get("ops")
+            if not isinstance(ops, list) or not ops or len(ops) > 32:
+                return {"ok": False, "error": "batch requires 1 to 32 operations."}
+            full_plan = []
+            try:
+                for op in ops:
+                    full_plan.extend(validate_helper_operation(op))
+            except (TypeError, ValueError) as exc:
+                return {"ok": False, "error": str(exc)}
+
+            applied = []
+            failed = []
+            last_err = ""
+            for argv, tolerate, label in full_plan:
+                try:
+                    ok, out, err = self.executor(argv)
+                except Exception as exc:
+                    ok, out, err = False, "", str(exc)
+                if ok:
+                    applied.append(label)
+                else:
+                    failed.append(label)
+                    last_err = err or out or f"Command failed: {label}"
+                    if not tolerate:
+                        return {
+                            "ok": False,
+                            "applied": applied,
+                            "failed": failed,
+                            "error": last_err,
+                        }
+            return {
+                "ok": len(applied) > 0 or len(failed) == 0,
+                "applied": applied,
+                "failed": failed,
+                "error": "" if not failed else last_err,
+            }
+
+        return {"ok": False, "error": f"Unknown helper verb: {verb}"}
+
+    def start_listening(self):
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.sock_path.exists():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sock_path))
+        if self.allowed_uid is not None and os.geteuid() == 0:
+            try:
+                os.chown(str(self.sock_path), self.allowed_uid, 0)
+            except OSError:
+                pass
+        os.chmod(str(self.sock_path), 0o600)
+        srv.listen(8)
+        srv.settimeout(0.3)
+        self._sock = srv
+        return srv
+
+    def start_background(self):
+        self.start_listening()
+        t = threading.Thread(target=self.serve_forever, daemon=True)
+        t.start()
+        return t
+
+    def serve_forever(self):
+        if self._sock is None:
+            self.start_listening()
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(5.0)
+                if not self._check_peer_uid(conn):
+                    conn.sendall(b'{"ok":false,"error":"Unauthorized peer UID."}\n')
+                    continue
+                try:
+                    chunks = []
+                    total = 0
+                    while total < 32768:
+                        data = conn.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        total += len(data)
+                        if b"\n" in data:
+                            break
+                    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+                    req = json.loads(raw) if raw else {}
+                    resp = self.handle_payload(req)
+                except Exception as exc:
+                    resp = {"ok": False, "error": str(exc)}
+                try:
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                except OSError:
+                    pass
+
+    def stop(self):
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self.sock_path.exists():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+
+
+def render_standalone_helper_script(python_executable):
+    """
+    Generate a self-contained root-owned `/usr/local/sbin/tcpoptimizer-helper`
+    executable containing ONLY the allowlisted TCP_KEYS bounds and UNIX-socket
+    dispatcher (zero imports from user-writable directories).
+    """
+    bounds_json = json.dumps(
+        {k: {"min": v["min"], "max": v["max"]} for k, v in TCP_KEYS.items()},
+        indent=2,
+    )
+    return f"""#!{python_executable}
+\"\"\"TCP Optimizer scoped root helper daemon (allowlisted sysctl & networksetup only).\"\"\"
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+
+APP_VERSION = {APP_VERSION!r}
+KEY_BOUNDS = {bounds_json}
+LOCAL_PEERCRED = 0x001
+
+
+def _clean_service(name):
+    if not isinstance(name, str):
+        raise ValueError("Service must be a string.")
+    s = name.strip()
+    if not s or len(s) > 128 or any(c in s for c in ("\\x00", "\\n", "\\r")):
+        raise ValueError("Invalid service name.")
+    return s
+
+
+def build_plan(op):
+    if not isinstance(op, dict):
+        raise ValueError("Operation must be an object.")
+    verb = op.get("verb")
+    if verb == "set_sysctls":
+        vals = op.get("values")
+        if not isinstance(vals, dict) or not vals:
+            raise ValueError("set_sysctls requires non-empty values.")
+        plan = []
+        for k, rv in vals.items():
+            if k not in KEY_BOUNDS or isinstance(rv, bool):
+                raise ValueError(f"Disallowed sysctl key/value: {{k}}")
+            v = int(rv)
+            b = KEY_BOUNDS[k]
+            if not (b["min"] <= v <= b["max"]):
+                raise ValueError(f"{{k}} out of bounds.")
+            plan.append((["/usr/sbin/sysctl", "-w", f"{{k}}={{v}}"], True, k))
+        return plan
+    if verb == "set_dns":
+        svc = _clean_service(op.get("service"))
+        srvs = op.get("servers")
+        if not isinstance(srvs, list) or not srvs or len(srvs) > 8:
+            raise ValueError("Invalid DNS server list.")
+        clean = []
+        for s in srvs:
+            if not isinstance(s, str) or not re.match(r"^(Empty|[0-9a-fA-F:.]+)$", s):
+                raise ValueError(f"Invalid DNS IP: {{s}}")
+            clean.append(s)
+        return [
+            (["/usr/sbin/networksetup", "-setdnsservers", svc, *clean], False, f"dns:{{svc}}"),
+            (["/usr/bin/dscacheutil", "-flushcache"], True, "flush_cache"),
+            (["/usr/bin/killall", "-HUP", "mDNSResponder"], True, "hup_mdns"),
+        ]
+    if verb == "flush_dns":
+        return [
+            (["/usr/bin/dscacheutil", "-flushcache"], True, "flush_cache"),
+            (["/usr/bin/killall", "-HUP", "mDNSResponder"], True, "hup_mdns"),
+        ]
+    if verb == "set_mtu":
+        svc = _clean_service(op.get("service"))
+        rv = op.get("mtu")
+        if isinstance(rv, bool):
+            raise ValueError("Invalid MTU.")
+        m = int(rv)
+        if not (576 <= m <= 9000):
+            raise ValueError("MTU out of range.")
+        plan = [(["/usr/sbin/networksetup", "-setMTU", svc, str(m)], False, f"mtu:{{svc}}")]
+        if op.get("sync_mss"):
+            mss = max(512, min(1460, m - 40))
+            plan.append((["/usr/sbin/sysctl", "-w", f"net.inet.tcp.mssdflt={{mss}}"], True, "net.inet.tcp.mssdflt"))
+        return plan
+    if verb == "renew_dhcp":
+        dev = op.get("device")
+        if not isinstance(dev, str) or not re.match(r"^en\\d{{1,2}}$", dev):
+            raise ValueError("Invalid interface device.")
+        return [(["/usr/sbin/ipconfig", "set", dev, "DHCP"], False, f"dhcp:{{dev}}")]
+    if verb == "order_services":
+        svcs = op.get("services") or op.get("order")
+        if not isinstance(svcs, list) or not svcs or len(svcs) > 32:
+            raise ValueError("Invalid service order list.")
+        return [(["/usr/sbin/networksetup", "-ordernetworkservices", *[_clean_service(x) for x in svcs]], False, "order")]
+    raise ValueError(f"Unknown verb: {{verb}}")
+
+
+def handle(req, allowed_uid):
+    if not isinstance(req, dict):
+        return {{"ok": False, "error": "Invalid request."}}
+    if req.get("verb") == "ping":
+        return {{"ok": True, "version": APP_VERSION, "allowed_uid": allowed_uid}}
+    if req.get("verb") != "batch":
+        return {{"ok": False, "error": "Unsupported verb."}}
+    ops = req.get("ops")
+    if not isinstance(ops, list) or not ops or len(ops) > 32:
+        return {{"ok": False, "error": "Invalid batch ops."}}
+    plan = []
+    try:
+        for op in ops:
+            plan.extend(build_plan(op))
+    except (TypeError, ValueError) as exc:
+        return {{"ok": False, "error": str(exc)}}
+    applied, failed, last_err = [], [], ""
+    for argv, tolerate, label in plan:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=20, shell=False)
+        if p.returncode == 0:
+            applied.append(label)
+        else:
+            failed.append(label)
+            last_err = (p.stderr or p.stdout or "").strip() or f"Failed: {{label}}"
+            if not tolerate:
+                return {{"ok": False, "applied": applied, "failed": failed, "error": last_err}}
+    return {{"ok": len(applied) > 0 or not failed, "applied": applied, "failed": failed, "error": "" if not failed else last_err}}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--socket", required=True)
+    ap.add_argument("--allowed-uid", type=int, required=True)
+    args = ap.parse_args()
+    os.makedirs(os.path.dirname(args.socket), mode=0o755, exist_ok=True)
+    if os.path.exists(args.socket):
+        os.unlink(args.socket)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(args.socket)
+    os.chown(args.socket, args.allowed_uid, 0)
+    os.chmod(args.socket, 0o600)
+    srv.listen(8)
+
+    def _shutdown(*_):
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if os.path.exists(args.socket):
+            try:
+                os.unlink(args.socket)
+            except OSError:
+                pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    while True:
+        conn, _ = srv.accept()
+        with conn:
+            conn.settimeout(5.0)
+            try:
+                raw_cred = conn.getsockopt(0, LOCAL_PEERCRED, 76)
+                _, peer_uid = struct.unpack("II", raw_cred[:8])
+                if peer_uid not in (0, args.allowed_uid):
+                    conn.sendall(b'{{"ok":false,"error":"Unauthorized UID."}}\\n')
+                    continue
+                chunks = []
+                total = 0
+                while total < 32768:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if b"\\n" in chunk:
+                        break
+                req = json.loads(b"".join(chunks).decode("utf-8", errors="replace").strip() or "{{}}")
+                resp = handle(req, args.allowed_uid)
+            except Exception as exc:
+                resp = {{"ok": False, "error": str(exc)}}
+            try:
+                conn.sendall((json.dumps(resp) + "\\n").encode("utf-8"))
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+class IncidentLogManager:
+    """
+    Records network health state transitions (outages, gateway drops, latency
+    spikes, captive portals, profile auto-switches, and recoveries with outage
+    duration) into a bounded rolling JSON log (`0600` permissions).
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else DEFAULT_INCIDENTS_PATH
+        self._lock = threading.Lock()
+        self._health_state = "OK"
+        self._state_since = time.time()
+        self._last_event_keys = {}  # dedupe_key -> monotonic_ts
+
+    def _load_raw(self):
+        if not self.path.exists():
+            return []
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and isinstance(data.get("incidents"), list):
+                return [i for i in data["incidents"] if isinstance(i, dict)]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def record(self, severity, kind, title, detail, network=None, dedupe_key=None, cooldown_sec=0.0, now_ts=None):
+        with self._lock:
+            now_mono = time.monotonic()
+            if dedupe_key and cooldown_sec > 0:
+                prev_ts = self._last_event_keys.get(dedupe_key)
+                if prev_ts is not None and (now_mono - prev_ts) < cooldown_sec:
+                    return None
+                self._last_event_keys[dedupe_key] = now_mono
+
+            now_epoch = float(now_ts) if now_ts is not None else time.time()
+            entry = {
+                "id": f"inc-{int(now_epoch * 1000)}-{secrets.token_hex(3)}",
+                "timestamp": datetime.fromtimestamp(now_epoch).strftime("%Y-%m-%d %H:%M:%S"),
+                "epoch": round(now_epoch, 2),
+                "severity": severity,
+                "kind": kind,
+                "title": title,
+                "headline": title,
+                "detail": detail,
+                "network": network or "Local Mac",
+            }
+            cutoff = now_epoch - (7 * 86400)
+            existing = [i for i in self._load_raw() if float(i.get("epoch") or 0) >= cutoff]
+            updated = [entry, *existing][:MAX_INCIDENTS]
+            _write_private_json(self.path, {"incidents": updated})
+            return entry
+
+    def observe_sample(self, gw_ms, inet_ms, network_label="Local Mac", now_ts=None):
+        """
+        Evaluate a gateway/internet ICMP sample and record only state
+        transitions (`OK -> ERROR/WARNING` and `ERROR/WARNING -> OK`).
+        """
+        now = float(now_ts) if now_ts is not None else time.time()
+        if inet_ms is None and gw_ms is None:
+            new_state = "GATEWAY_LOSS"
+        elif inet_ms is None and gw_ms is not None:
+            new_state = "UPSTREAM_DOWN"
+        elif (inet_ms is not None and inet_ms > 100.0) or (gw_ms is not None and gw_ms > 35.0):
+            new_state = "HIGH_LATENCY"
+        else:
+            new_state = "OK"
+
+        with self._lock:
+            prev_state = self._health_state
+            prev_since = self._state_since
+            if new_state == prev_state:
+                return None
+            # Require inet_ms <= 85 ms to leave HIGH_LATENCY (hysteresis against flapping)
+            if prev_state == "HIGH_LATENCY" and new_state == "OK" and inet_ms is not None and inet_ms > 85.0:
+                return None
+            self._health_state = new_state
+            self._state_since = now
+
+        if new_state == "GATEWAY_LOSS":
+            return self.record(
+                "ERROR",
+                "gateway_loss",
+                "Local link or gateway dropout",
+                f"Both local gateway and 1.1.1.1 stopped responding on {network_label}.",
+                network=network_label,
+                now_ts=now,
+            )
+        if new_state == "UPSTREAM_DOWN":
+            return self.record(
+                "ERROR",
+                "upstream_outage",
+                "ISP upstream unreachable",
+                f"Local gateway responded ({gw_ms:.1f} ms) while 1.1.1.1 timed out on {network_label}.",
+                network=network_label,
+                now_ts=now,
+            )
+        if new_state == "HIGH_LATENCY":
+            gw_note = f", gateway {gw_ms:.1f} ms" if gw_ms is not None else ""
+            return self.record(
+                "WARNING",
+                "latency_spike",
+                "Latency spike detected",
+                f"Internet RTT spiked to {inet_ms:.1f} ms{gw_note} on {network_label}.",
+                network=network_label,
+                now_ts=now,
+            )
+        # Transitioned back to OK from an anomaly
+        dur_s = max(1, int(round(now - prev_since)))
+        dur_str = f"{dur_s // 60}m {dur_s % 60}s" if dur_s >= 60 else f"{dur_s}s"
+        return self.record(
+            "OK",
+            "recovered",
+            f"Path recovered ({dur_str})",
+            f"Normal reachability restored ({inet_ms:.1f} ms RTT) on {network_label}.",
+            network=network_label,
+            now_ts=now,
+        )
+
+    def list_recent(self, hours=24):
+        cutoff = time.time() - (hours * 3600)
+        return [i for i in self._load_raw() if float(i.get("epoch") or 0) >= cutoff]
+
+    def summary_24h(self):
+        recent = self.list_recent(hours=24)
+        outages = sum(1 for i in recent if i.get("severity") == "ERROR")
+        warnings = sum(1 for i in recent if i.get("severity") == "WARNING")
+        recoveries = sum(1 for i in recent if i.get("kind") == "recovered")
+        latest_alert = next((i for i in recent if i.get("severity") in ("ERROR", "WARNING")), None)
+        return {
+            "total": len(recent),
+            "outages": outages,
+            "warnings": warnings,
+            "recoveries": recoveries,
+            "latest_alert": latest_alert,
+        }
+
+    def clear(self):
+        with self._lock:
+            self._health_state = "OK"
+            self._state_since = time.time()
+            self._last_event_keys.clear()
+        if self.path.exists():
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
 
 
 class NetworkProfileManager:
@@ -786,6 +1449,7 @@ class NetworkProfileManager:
         sysctls=None,
         dns_servers=None,
         mtu=None,
+        auto_apply=True,
         profile_id=None,
     ):
         clean_name = (name or "").strip()
@@ -843,6 +1507,7 @@ class NetworkProfileManager:
             "sysctls": clean_sysctls,
             "dns_servers": clean_dns,
             "mtu": clean_mtu,
+            "auto_apply": bool(auto_apply) if fingerprint else False,
             "updated_at": now_str,
         }
         updated = [entry, *filtered][:MAX_NETWORK_PROFILES]
@@ -928,18 +1593,161 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 class TCPOptimizerEngine:
     """Thread-safe diagnostic, remediation, and sysctl tuning engine."""
 
-    def __init__(self, snapshot_manager=None, baseline_path=None, profiles_path=None, history_path=None):
+    def __init__(
+        self,
+        snapshot_manager=None,
+        baseline_path=None,
+        profiles_path=None,
+        history_path=None,
+        incidents_path=None,
+        settings_path=None,
+        helper_sock_path=None,
+    ):
         self.snapshots = snapshot_manager or SnapshotManager()
         self.baseline_path = Path(baseline_path) if baseline_path is not None else DEFAULT_BASELINE_PATH
         self.profiles = NetworkProfileManager(path=profiles_path)
         self.bench_history = BenchmarkHistoryManager(path=history_path)
+        self.incidents = IncidentLogManager(path=incidents_path)
+        self.settings_path = Path(settings_path) if settings_path is not None else DEFAULT_SETTINGS_PATH
+        self.helper_sock_path = Path(helper_sock_path) if helper_sock_path is not None else DEFAULT_HELPER_SOCK
         self._lock = threading.Lock()
         self.baseline_data = self._load_persisted_baseline()
+        self.settings = self._load_settings()
         self._gw_cache = (0.0, None, None)  # (monotonic_ts, gw_ip, gw_iface)
         self._services_cache = (0.0, None)  # (monotonic_ts, services_list)
+        self._last_route_fingerprint = None
         self._cancel_event = threading.Event()
         self._active_procs = set()
         self._busy_count = 0
+
+    def _load_settings(self):
+        defaults = {"auto_switch_profiles": True}
+        if not self.settings_path.exists():
+            return defaults
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                defaults.update({k: bool(v) for k, v in data.items() if k in defaults})
+        except (OSError, json.JSONDecodeError):
+            pass
+        return defaults
+
+    def update_settings(self, patch):
+        if not isinstance(patch, dict):
+            return False, "Invalid settings payload."
+        with self._lock:
+            for k in ("auto_switch_profiles",):
+                if k in patch:
+                    self.settings[k] = bool(patch[k])
+            snapshot = dict(self.settings)
+        _write_private_json(self.settings_path, snapshot)
+        return True, "Updated preferences."
+
+    def get_helper_status(self):
+        ping = send_helper_request(self.helper_sock_path, {"verb": "ping"}, timeout=0.6)
+        active = bool(ping and ping.get("ok"))
+        installed = active or os.path.exists(HELPER_DAEMON_PLIST)
+        return {
+            "installed": installed,
+            "active": active,
+            "version": ping.get("version") if active else None,
+            "socket": str(self.helper_sock_path),
+            "label": HELPER_DAEMON_LABEL,
+        }
+
+    def _execute_privileged_ops(self, ops, fallback_shell_cmd):
+        """
+        Execute allowlisted privileged operations through the scoped root
+        helper socket when installed and active; otherwise fall back to
+        macOS's native `osascript ... with administrator privileges` dialog.
+        """
+        h_res = send_helper_request(self.helper_sock_path, {"verb": "batch", "ops": ops}, timeout=25.0)
+        if h_res is not None:
+            ok = bool(h_res.get("ok"))
+            return ok, ", ".join(h_res.get("applied") or []), h_res.get("error") or ""
+        return run_privileged(fallback_shell_cmd)
+
+    def _apply_sysctls_via_helper_or_priv(self, diff_values, current_sysctls=None):
+        ordered = order_sysctl_writes(diff_values, current_sysctls=current_sysctls)
+        if not ordered:
+            return True, [], [], ""
+        h_res = send_helper_request(
+            self.helper_sock_path,
+            {"verb": "batch", "ops": [{"verb": "set_sysctls", "values": {k: int(v) for k, v in ordered.items()}}]},
+            timeout=20.0,
+        )
+        if h_res is not None:
+            applied = h_res.get("applied") or []
+            failed = h_res.get("failed") or []
+            return (len(failed) == 0 and bool(h_res.get("ok"))), applied, failed, h_res.get("error") or ""
+        return apply_sysctl_values(ordered, current_sysctls=current_sysctls)
+
+    def install_privileged_helper(self):
+        """Install the root-owned allowlisted UNIX-socket helper via one-time admin auth."""
+        py_bin = sys.executable or "/usr/bin/python3"
+        uid = os.getuid()
+        helper_src = render_standalone_helper_script(py_bin)
+        plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{HELPER_DAEMON_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{py_bin}</string>
+        <string>{HELPER_BIN_PATH}</string>
+        <string>--socket</string>
+        <string>{self.helper_sock_path}</string>
+        <string>--allowed-uid</string>
+        <string>{uid}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>
+"""
+        with tempfile.TemporaryDirectory(prefix="tcpopt-helper-") as tmpdir:
+            tmp_bin = os.path.join(tmpdir, "tcpoptimizer-helper")
+            tmp_plist = os.path.join(tmpdir, "helper.plist")
+            with open(tmp_bin, "w", encoding="utf-8") as fh:
+                fh.write(helper_src)
+            with open(tmp_plist, "w", encoding="utf-8") as fh:
+                fh.write(plist_content)
+
+            cmd = (
+                f"launchctl unload -w {HELPER_DAEMON_PLIST} 2>/dev/null; "
+                f"mkdir -p {shlex.quote(os.path.dirname(HELPER_BIN_PATH))} {shlex.quote(HELPER_SOCK_DIR)} && "
+                f"cp {shlex.quote(tmp_bin)} {HELPER_BIN_PATH} && "
+                f"chown root:wheel {HELPER_BIN_PATH} && "
+                f"chmod 755 {HELPER_BIN_PATH} && "
+                f"cp {shlex.quote(tmp_plist)} {HELPER_DAEMON_PLIST} && "
+                f"chown root:wheel {HELPER_DAEMON_PLIST} && "
+                f"chmod 644 {HELPER_DAEMON_PLIST} && "
+                f"launchctl load -w {HELPER_DAEMON_PLIST}"
+            )
+            ok, out, err = run_privileged(cmd)
+        if not ok:
+            return False, err or out or "Privileged helper installation cancelled or failed."
+        # Wait briefly for LaunchDaemon socket bind
+        for _ in range(15):
+            if self.get_helper_status()["active"]:
+                break
+            time.sleep(0.15)
+        return True, "Installed scoped privileged helper (no repeated password prompts for tuning or profile switches)."
+
+    def uninstall_privileged_helper(self):
+        cmd = (
+            f"launchctl unload -w {HELPER_DAEMON_PLIST} 2>/dev/null; "
+            f"rm -f {HELPER_DAEMON_PLIST} {HELPER_BIN_PATH} {shlex.quote(str(self.helper_sock_path))}"
+        )
+        ok, out, err = run_privileged(cmd)
+        if ok:
+            return True, "Removed scoped privileged helper."
+        return False, err or out or "Failed to remove privileged helper."
 
     def _load_persisted_baseline(self):
         if not self.baseline_path.exists():
@@ -1141,9 +1949,82 @@ class TCPOptimizerEngine:
             "matched_profile_id": matched.get("id") if matched else None,
         }
 
+    def handle_route_change(self, trigger="watcher"):
+        """
+        Called when `NWPathMonitor` or background telemetry detects a route
+        change. If a matching `auto_apply` profile exists and the scoped helper
+        is active, applies it silently—unless a captive portal requires DHCP DNS.
+        """
+        self.invalidate_caches()
+        net_sig = self.get_current_network_signature()
+        fp = net_sig.get("fingerprint")
+        with self._lock:
+            prev_fp = self._last_route_fingerprint
+            self._last_route_fingerprint = fp
+            auto_enabled = bool(self.settings.get("auto_switch_profiles", True))
+
+        if not fp or fp == prev_fp or not auto_enabled:
+            return {"switched": False, "network": net_sig, "reason": "No route transition or auto-switch disabled."}
+
+        matched_id = net_sig.get("matched_profile_id")
+        if not matched_id:
+            return {"switched": False, "network": net_sig, "reason": "No profile bound to this route."}
+
+        prof = self.profiles.get_profile(matched_id)
+        if not prof or not prof.get("auto_apply", True):
+            return {"switched": False, "network": net_sig, "reason": "Matched profile has auto-apply disabled."}
+
+        if not self.get_helper_status()["active"]:
+            return {
+                "switched": False,
+                "network": net_sig,
+                "reason": "Install the scoped privileged helper to enable automatic background switching.",
+            }
+
+        # Captive-portal safety guard before applying custom non-DHCP DNS
+        dns_servers = prof.get("dns_servers")
+        wants_static_dns = bool(dns_servers and dns_servers != ["Empty"])
+        skip_dns = False
+        if wants_static_dns:
+            cap_rep, _ = self.collect_captive_portal()
+            if cap_rep.meta.get("captive_detected"):
+                skip_dns = True
+                self.incidents.record(
+                    "WARNING",
+                    "captive_portal",
+                    f"Captive portal paused DNS for '{prof['name']}'",
+                    f"Kept DHCP DNS on {net_sig['label']} so portal login page ({cap_rep.meta.get('portal_url') or 'captive.apple.com'}) can load.",
+                    network=net_sig["label"],
+                    dedupe_key=f"captive:{fp}",
+                    cooldown_sec=300.0,
+                )
+
+        ok, msg = self.apply_network_profile(matched_id, skip_dns=skip_dns)
+        if ok:
+            self.incidents.record(
+                "INFO",
+                "profile_switched",
+                f"Auto-applied '{prof['name']}'",
+                f"{msg} (route: {net_sig['label']}, trigger: {trigger}).",
+                network=net_sig["label"],
+                dedupe_key=f"switch:{fp}:{matched_id}",
+                cooldown_sec=60.0,
+            )
+        return {"switched": ok, "message": msg, "captive_skipped_dns": skip_dns, "network": net_sig}
+
     def get_menu_bar_status(self):
         """Fast status summary polled by the native macOS NSStatusItem menu bar companion."""
         net_sig = self.get_current_network_signature()
+        fp = net_sig.get("fingerprint")
+        with self._lock:
+            prev_fp = self._last_route_fingerprint
+        if prev_fp is not None and fp and fp != prev_fp and not self.is_measuring:
+            self.handle_route_change(trigger="poll")
+        elif prev_fp is None and fp:
+            with self._lock:
+                self._last_route_fingerprint = fp
+
+        inc_summary = self.incidents.summary_24h()
         if self.is_measuring:
             return {
                 "status": "OK",
@@ -1151,10 +2032,13 @@ class TCPOptimizerEngine:
                 "headline": "Running diagnostics…",
                 "network_label": net_sig["label"],
                 "matched_profile": net_sig["matched_profile"],
+                "outages_24h": inc_summary["outages"],
+                "latest_alert": inc_summary["latest_alert"],
             }
         p = self.pulse()
         inet_ms = p.get("inet_ms")
         gw_ms = p.get("gw_ms")
+        inc_summary = self.incidents.summary_24h()
         if inet_ms is None and gw_ms is None:
             status = "ERROR"
             badge = "Offline"
@@ -1180,16 +2064,20 @@ class TCPOptimizerEngine:
             "matched_profile": net_sig["matched_profile"],
             "gw_ms": gw_ms,
             "inet_ms": inet_ms,
+            "outages_24h": inc_summary["outages"],
+            "latest_alert": inc_summary["latest_alert"],
         }
 
     def get_full_state(self, force_refresh=False):
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             f_sys = pool.submit(read_all_tcp_sysctls)
             f_svc = pool.submit(self.list_services_with_details, force_refresh)
             f_per = pool.submit(self.get_persistence_status)
+            f_hlp = pool.submit(self.get_helper_status)
             sysctls = f_sys.result()
             services = f_svc.result()
             persistence = f_per.result()
+            helper_status = f_hlp.result()
 
         b_metrics = self.baseline_benchmark
         baseline_findings = [
@@ -1197,6 +2085,10 @@ class TCPOptimizerEngine:
             for k, v in format_benchmark_findings(b_metrics)
         ]
         net_sig = self.get_current_network_signature(services=services)
+        with self._lock:
+            if self._last_route_fingerprint is None and net_sig.get("fingerprint"):
+                self._last_route_fingerprint = net_sig["fingerprint"]
+            cur_settings = dict(self.settings)
 
         return {
             "app_version": APP_VERSION,
@@ -1209,6 +2101,10 @@ class TCPOptimizerEngine:
             "services": services,
             "network": net_sig,
             "network_profiles": self.profiles.list_profiles(),
+            "helper": helper_status,
+            "settings": cur_settings,
+            "incidents": self.incidents.list_recent(hours=24)[:50],
+            "incident_summary": self.incidents.summary_24h(),
             "persistence": persistence,
             "snapshot": self.snapshots.summary(),
             "baseline_findings": baseline_findings,
@@ -1260,6 +2156,8 @@ class TCPOptimizerEngine:
             f_in = pool.submit(ping_inet)
             gw_ms, gw_lost = f_gw.result()
             inet_ms, inet_lost = f_in.result()
+            net_label = f"{gw_iface or 'route'} · {(gw_ip or 'offline').split('%', 1)[0]}"
+            new_incident = self.incidents.observe_sample(gw_ms, inet_ms, network_label=net_label)
             return {
                 "gw_ip": gw_ip,
                 "gw_iface": gw_iface,
@@ -1267,6 +2165,7 @@ class TCPOptimizerEngine:
                 "inet_ms": inet_ms,
                 "gw_lost": gw_lost,
                 "inet_lost": inet_lost,
+                "incident": new_incident,
             }
 
     def probe_path(self):
@@ -1603,11 +2502,28 @@ class TCPOptimizerEngine:
         )
         return parse_traceroute_output(ok, out, err, target=target, cmd=cmd_str), cmd_str
 
+    def collect_nettop(self, sysctls=None, cancel_event=None):
+        cmd_list = [
+            "nettop", "-P", "-x", "-L", "2", "-s", "1",
+            "-J", "bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx",
+        ]
+        cmd_str = " ".join(cmd_list)
+        t0 = time.monotonic()
+        ok, out, err = run(
+            cmd_list,
+            timeout=10,
+            cancel_event=cancel_event,
+            proc_registry=self._active_procs,
+        )
+        elapsed = max(0.8, min(3.0, time.monotonic() - t0))
+        return parse_nettop_output(ok, out, err, interval_sec=1.0 if elapsed < 1.6 else elapsed, cmd=cmd_str), cmd_str
+
     def run_check_by_name(self, name):
         dispatch = {
             "wifi": self.collect_wifi,
             "ifconfig": self.collect_ifconfig,
             "services": self.collect_services,
+            "nettop": self.collect_nettop,
             "captive": self.collect_captive_portal,
             "dns": self.collect_dns,
             "ping": self.collect_ping,
@@ -1630,7 +2546,7 @@ class TCPOptimizerEngine:
     def stream_all_checks(self, include_networkquality=True):
         """
         Generator yielding streaming event dicts:
-        - Phase 1: Single batch `sysctl` + shared `ifconfig`, then 8 fast checks
+        - Phase 1: Single batch `sysctl` + shared `ifconfig`, then 9 fast checks
           concurrently so they complete in ~1.5–2.5s without saturating the link.
         - Phase 2: `networkQuality -v` afterward so throughput saturation never
           skews ping/DNS latency measurements.
@@ -1647,7 +2563,7 @@ class TCPOptimizerEngine:
             }
             yield {
                 "type": "status",
-                "message": f"Running parallel link, portal, DNS, ping, and MTU checks (0/{total})",
+                "message": f"Running parallel link, traffic, portal, DNS, ping, and MTU checks (0/{total})",
                 "total": total,
             }
 
@@ -1657,6 +2573,7 @@ class TCPOptimizerEngine:
             fast_jobs = {
                 "ifconfig": lambda: self.collect_ifconfig(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
                 "services": lambda: self.collect_services(sysctls=sysctls, ifconfig_res=ifconfig_res, cancel_event=cancel_ev),
+                "nettop": lambda: self.collect_nettop(sysctls=sysctls, cancel_event=cancel_ev),
                 "captive": lambda: self.collect_captive_portal(sysctls=sysctls, cancel_event=cancel_ev),
                 "dns": lambda: self.collect_dns(sysctls=sysctls, cancel_event=cancel_ev),
                 "ping": lambda: self.collect_ping(sysctls=sysctls, cancel_event=cancel_ev),
@@ -1938,13 +2855,14 @@ class TCPOptimizerEngine:
                 sysctls=sysctls,
                 dns_servers=dns_servers,
                 mtu=mtu_val,
+                auto_apply=bool(payload.get("auto_apply", True)),
                 profile_id=payload.get("id"),
             )
             return True, f"Saved network profile '{entry['name']}'.", entry
         except (TypeError, ValueError) as exc:
             return False, str(exc), None
 
-    def apply_network_profile(self, profile_id):
+    def apply_network_profile(self, profile_id, skip_dns=False):
         prof = self.profiles.get_profile(profile_id)
         if not prof:
             return False, "Network profile not found."
@@ -1952,6 +2870,7 @@ class TCPOptimizerEngine:
         svc, services = self._resolve_target_service(prof.get("service"))
         live_sys = read_all_tcp_sysctls()
         cmds = []
+        ops = []
         summary_parts = []
 
         target_sys = None
@@ -1962,13 +2881,15 @@ class TCPOptimizerEngine:
 
         if target_sys:
             diff = prepare_sysctl_diff(target_sys, current_sysctls=live_sys)
-            for k, v in diff.items():
-                cmds.append(f"(sysctl -w {k}={int(v)} >/dev/null 2>&1 || true)")
             if diff:
+                ops.append({"verb": "set_sysctls", "values": {k: int(v) for k, v in diff.items()}})
+                for k, v in diff.items():
+                    cmds.append(f"(sysctl -w {k}={int(v)} >/dev/null 2>&1 || true)")
                 summary_parts.append(f"{len(diff)} sysctl key{'s' if len(diff) != 1 else ''}")
 
-        if svc and prof.get("dns_servers"):
+        if svc and prof.get("dns_servers") and not skip_dns:
             dns_args = " ".join(shlex.quote(s) for s in prof["dns_servers"])
+            ops.append({"verb": "set_dns", "service": svc["name"], "servers": list(prof["dns_servers"])})
             cmds.append(
                 f"networksetup -setdnsservers {shlex.quote(svc['name'])} {dns_args} && "
                 "(dscacheutil -flushcache >/dev/null 2>&1; killall -HUP mDNSResponder >/dev/null 2>&1 || true)"
@@ -1979,23 +2900,26 @@ class TCPOptimizerEngine:
         if svc and prof.get("mtu"):
             mtu_int = int(prof["mtu"])
             mss = max(512, min(1460, mtu_int - 40))
+            ops.append({"verb": "set_mtu", "service": svc["name"], "mtu": mtu_int, "sync_mss": True})
             cmds.append(f"networksetup -setMTU {shlex.quote(svc['name'])} {mtu_int}")
             cmds.append(f"(sysctl -w net.inet.tcp.mssdflt={mss} >/dev/null 2>&1 || true)")
             summary_parts.append(f"MTU {mtu_int}")
 
-        if not cmds:
-            return True, f"Settings in '{prof['name']}' already match active configuration."
+        if not ops:
+            note = " (DNS skipped while captive portal active)" if skip_dns else ""
+            return True, f"Settings in '{prof['name']}' already match active configuration{note}."
 
         self.snapshots.save(
             reason=f"Apply network profile: {prof['name']}",
             sysctls=live_sys,
             services_detail=services,
         )
-        ok, out, err = run_privileged(" ; ".join(cmds))
+        ok, out, err = self._execute_privileged_ops(ops, " ; ".join(cmds))
         self.invalidate_caches()
         if not ok:
             return False, err or out or f"Failed to apply network profile '{prof['name']}'."
-        return True, f"Applied profile '{prof['name']}' ({', '.join(summary_parts)})."
+        note = " (kept DHCP DNS for captive portal)" if skip_dns else ""
+        return True, f"Applied profile '{prof['name']}' ({', '.join(summary_parts)}){note}."
 
     def delete_network_profile(self, profile_id):
         if self.profiles.delete_profile(profile_id):
@@ -2015,7 +2939,7 @@ class TCPOptimizerEngine:
             return True, f"All supported parameters in '{name}' are already active."
 
         self._capture_snapshot_before_change(f"Apply profile: {name}")
-        all_ok, applied, failed, raw = apply_sysctl_values(diff, current_sysctls=current)
+        all_ok, applied, failed, raw = self._apply_sysctls_via_helper_or_priv(diff, current_sysctls=current)
         if all_ok:
             return True, f"Applied '{name}' ({len(applied)} parameter{'s' if len(applied) != 1 else ''} updated)."
         if applied:
@@ -2035,7 +2959,7 @@ class TCPOptimizerEngine:
             return True, "No parameter values differed from live kernel settings."
 
         self._capture_snapshot_before_change("Manual sysctl parameter update")
-        all_ok, applied, failed, raw = apply_sysctl_values(diff, current_sysctls=current)
+        all_ok, applied, failed, raw = self._apply_sysctls_via_helper_or_priv(diff, current_sysctls=current)
         if all_ok:
             return True, f"Updated {len(applied)} parameter{'s' if len(applied) != 1 else ''}: {', '.join(applied)}."
         if applied:
@@ -2079,7 +3003,8 @@ class TCPOptimizerEngine:
             f"networksetup -setdnsservers {shlex.quote(svc['name'])} {args} && "
             "dscacheutil -flushcache && (killall -HUP mDNSResponder || true)"
         )
-        ok, out, err = run_privileged(cmd)
+        ops = [{"verb": "set_dns", "service": svc["name"], "servers": list(servers)}]
+        ok, out, err = self._execute_privileged_ops(ops, cmd)
         self.invalidate_caches()
         if not ok:
             return False, err or out or "Failed to update DNS servers."
@@ -2087,7 +3012,10 @@ class TCPOptimizerEngine:
         return True, f"Set DNS on '{svc['name']}' to {label} and flushed resolver cache."
 
     def fix_flush_dns(self):
-        ok, out, err = run_privileged("dscacheutil -flushcache && (killall -HUP mDNSResponder || true)")
+        ok, out, err = self._execute_privileged_ops(
+            [{"verb": "flush_dns"}],
+            "dscacheutil -flushcache && (killall -HUP mDNSResponder || true)",
+        )
         if ok:
             return True, "Flushed macOS DNS cache."
         return False, err or out or "Failed to flush DNS cache."
@@ -2113,7 +3041,8 @@ class TCPOptimizerEngine:
         mss = max(512, min(1460, mtu_int - 40))
         if sync_mss:
             cmds.append(f"(sysctl -w net.inet.tcp.mssdflt={mss} >/dev/null 2>&1 || true)")
-        ok, out, err = run_privileged(" && ".join(cmds))
+        ops = [{"verb": "set_mtu", "service": svc["name"], "mtu": mtu_int, "sync_mss": bool(sync_mss)}]
+        ok, out, err = self._execute_privileged_ops(ops, " && ".join(cmds))
         self.invalidate_caches()
         if not ok:
             return False, err or out or "Failed to set MTU (hardware may not support custom MTU)."
@@ -2134,7 +3063,10 @@ class TCPOptimizerEngine:
         if not device:
             return False, "Select a physical network service (such as en0) to renew DHCP."
 
-        ok, out, err = run_privileged(f"ipconfig set {shlex.quote(device)} DHCP")
+        ok, out, err = self._execute_privileged_ops(
+            [{"verb": "renew_dhcp", "device": device}],
+            f"ipconfig set {shlex.quote(device)} DHCP",
+        )
         self.invalidate_caches()
         if ok:
             return True, f"Requested fresh DHCP lease on {label}."
@@ -2174,7 +3106,10 @@ class TCPOptimizerEngine:
             services_detail=services,
         )
         args = " ".join(shlex.quote(n) for n in new_order)
-        ok, out, err = run_privileged(f"networksetup -ordernetworkservices {args}")
+        ok, out, err = self._execute_privileged_ops(
+            [{"verb": "order_services", "services": list(new_order)}],
+            f"networksetup -ordernetworkservices {args}",
+        )
         self.invalidate_caches()
         if ok:
             return True, f"Updated service priority: {' -> '.join(new_order[:4])}."
@@ -2374,6 +3309,15 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 self._send_json(HTTPStatus.OK, {"ok": True, **engine.pulse()})
             elif path == "/api/menu-status":
                 self._send_json(HTTPStatus.OK, {"ok": True, **engine.get_menu_bar_status()})
+            elif path == "/api/incidents":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "incidents": engine.incidents.list_recent(hours=24)[:50],
+                        "summary": engine.incidents.summary_24h(),
+                    },
+                )
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown API endpoint."})
 
@@ -2522,8 +3466,39 @@ def create_http_server(engine, host="127.0.0.1", port=0, session_token=None):
                 self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
                 return
 
+            if path == "/api/incidents/clear":
+                engine.incidents.clear()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True, "message": "Cleared 24-hour incident log.", "state": engine.get_full_state()},
+                )
+                return
+
+            if path == "/api/helper/install":
+                ok, msg = engine.install_privileged_helper()
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/helper/uninstall":
+                ok, msg = engine.uninstall_privileged_helper()
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
+            if path == "/api/network/route-changed":
+                res = engine.handle_route_change(trigger=body.get("trigger", "watcher"))
+                self._send_json(HTTPStatus.OK, {"ok": True, **res, "state": engine.get_full_state(force_refresh=True)})
+                return
+
+            if path == "/api/settings":
+                ok, msg = engine.update_settings(body)
+                code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
+                self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state()})
+                return
+
             if path == "/api/snapshot/restore":
-                ok, msg = engine.snapshots.restore(snapshot_id=body.get("id"))
+                ok, msg = engine.snapshots.restore(snapshot_id=body.get("id"), helper_sock_path=engine.helper_sock_path)
                 engine.invalidate_caches()
                 code = HTTPStatus.OK if ok else HTTPStatus.BAD_REQUEST
                 self._send_json(code, {"ok": ok, "message": msg, "error": None if ok else msg, "state": engine.get_full_state(force_refresh=True)})

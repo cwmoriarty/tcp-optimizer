@@ -1,0 +1,64 @@
+name: Build & Release macOS App
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m py_compile diagnostics.py ui.py tcp_optimizer.py setup.py
+          python3 -W default -m unittest discover -s tests -v
+
+      - name: Verify inline UI JavaScript syntax
+        run: |
+          python3 -c 'import re, ui; m = re.findall(r"<script>(.*?)</script>", ui.APP_TEMPLATE, re.S); open("/tmp/app.js", "w").write(m[-1])'
+          node --check /tmp/app.js
+
+      - name: Build Universal macOS .app and .dmg
+        env:
+          APP_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x scripts/build_app.sh scripts/notarize_app.sh
+          ./scripts/build_app.sh --dmg
+          lipo -archs "dist/TCP Optimizer.app/Contents/MacOS/TCPOptimizer"
+          codesign --verify --deep --strict "dist/TCP Optimizer.app"
+
+      - name: Package .app zip archive
+        run: |
+          VERSION=$(python3 -c 'import tcp_optimizer; print(tcp_optimizer.APP_VERSION)')
+          ditto -c -k --keepParent "dist/TCP Optimizer.app" "dist/TCP-Optimizer-${VERSION}-universal.zip"
+          shasum -a 256 dist/*.dmg dist/*.zip > dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcp-optimizer-macos
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS.txt

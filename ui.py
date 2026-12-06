@@ -24,7 +24,17 @@ CACHE_DIR = Path.home() / "Library" / "Caches" / "com.cwmoriarty.tcpoptimizer"
 
 MACOS_HOST_SWIFT = r"""
 import Cocoa
+import Network
+import UserNotifications
 import WebKit
+
+struct AlertItemPayload: Decodable {
+    let id: String?
+    let severity: String?
+    let headline: String?
+    let detail: String?
+    let timestamp: String?
+}
 
 struct MenuStatusPayload: Decodable {
     let ok: Bool?
@@ -33,6 +43,8 @@ struct MenuStatusPayload: Decodable {
     let headline: String?
     let network_label: String?
     let matched_profile: String?
+    let outages_24h: Int?
+    let latest_alert: AlertItemPayload?
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate {
@@ -42,20 +54,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     var headlineMenuItem: NSMenuItem!
     var networkMenuItem: NSMenuItem!
     var keepInMenuBarItem: NSMenuItem!
+    var notifyDropoutsItem: NSMenuItem?
     var pollTimer: Timer?
     var backendProcess: Process?
 
     let targetURL: URL
     let sessionToken: String
+    let canUseUserNotifications: Bool
     var keepInMenuBar: Bool
+    var notifyOnDropouts: Bool
+    var lastSeenAlertId: String?
+    var hasSeededAlertId = false
 
-    init(url: URL, token: String, defaultKeepInMenuBar: Bool) {
+    let pathMonitor = NWPathMonitor()
+    let pathQueue = DispatchQueue(label: "com.cwmoriarty.tcpoptimizer.pathmonitor")
+    var pathInitialized = false
+    var routeDebounceWork: DispatchWorkItem?
+
+    init(url: URL, token: String, defaultKeepInMenuBar: Bool, canUseNotifications: Bool) {
         self.targetURL = url
         self.sessionToken = token
+        self.canUseUserNotifications = canUseNotifications
         if UserDefaults.standard.object(forKey: "KeepInMenuBar") != nil {
             self.keepInMenuBar = UserDefaults.standard.bool(forKey: "KeepInMenuBar")
         } else {
             self.keepInMenuBar = defaultKeepInMenuBar
+        }
+        if UserDefaults.standard.object(forKey: "NotifyOnDropouts") != nil {
+            self.notifyOnDropouts = UserDefaults.standard.bool(forKey: "NotifyOnDropouts")
+        } else {
+            self.notifyOnDropouts = true
         }
         super.init()
     }
@@ -63,6 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
         setupStatusBarItem()
+        if canUseUserNotifications && notifyOnDropouts {
+            requestNotificationPermission()
+        }
 
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
@@ -94,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSApp.activate(ignoringOtherApps: true)
 
         webView.load(URLRequest(url: targetURL))
+        startRouteWatcher()
         pollMenuStatus()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: true) { [weak self] _ in
             self?.pollMenuStatus()
@@ -121,6 +153,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
+        routeDebounceWork?.cancel()
+        pathMonitor.cancel()
         if let proc = backendProcess, proc.isRunning {
             proc.terminate()
         }
@@ -146,8 +180,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         keepInMenuBarItem.state = keepInMenuBar ? .on : .off
     }
 
+    @objc func toggleNotifyOnDropouts(_ sender: Any?) {
+        notifyOnDropouts.toggle()
+        UserDefaults.standard.set(notifyOnDropouts, forKey: "NotifyOnDropouts")
+        notifyDropoutsItem?.state = notifyOnDropouts ? .on : .off
+        if canUseUserNotifications && notifyOnDropouts {
+            requestNotificationPermission()
+        }
+    }
+
     @objc func reloadPage(_ sender: Any?) {
         webView.reload()
+    }
+
+    private func requestNotificationPermission() {
+        guard canUseUserNotifications else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func deliverNotification(alert: AlertItemPayload) {
+        guard canUseUserNotifications, notifyOnDropouts else { return }
+        let content = UNMutableNotificationContent()
+        content.title = alert.headline ?? "Network status changed"
+        content.body = alert.detail ?? ""
+        content.sound = .default
+        let reqId = alert.id ?? UUID().uuidString
+        let req = UNNotificationRequest(identifier: reqId, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private func startRouteWatcher() {
+        pathMonitor.pathUpdateHandler = { [weak self] _ in
+            guard let self = self else { return }
+            if !self.pathInitialized {
+                self.pathInitialized = true
+                return
+            }
+            self.routeDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.notifyBackendRouteChanged()
+            }
+            self.routeDebounceWork = work
+            self.pathQueue.asyncAfter(deadline: .now() + 1.5, execute: work)
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    private func notifyBackendRouteChanged() {
+        guard !sessionToken.isEmpty,
+              let routeURL = URL(string: "/api/network/route-changed", relativeTo: targetURL) else {
+            return
+        }
+        var req = URLRequest(url: routeURL, timeoutInterval: 8.0)
+        req.httpMethod = "POST"
+        req.setValue(sessionToken, forHTTPHeaderField: "X-Session-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{\"trigger\":\"nwpath\"}".utf8)
+
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.pollMenuStatus()
+                self?.webView?.evaluateJavaScript("window.__tcpRefreshState && window.__tcpRefreshState();", completionHandler: nil)
+            }
+        }.resume()
     }
 
     private func pollMenuStatus() {
@@ -170,13 +265,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     let badgeText = decoded.badge ?? ""
                     button.title = badgeText.isEmpty ? "" : " \(badgeText)"
                 }
-                self.headlineMenuItem.title = decoded.headline ?? "TCP Optimizer"
+                let outageCount = decoded.outages_24h ?? 0
+                let baseHead = decoded.headline ?? "TCP Optimizer"
+                self.headlineMenuItem.title = outageCount > 0 ? "\(baseHead) · \(outageCount) outage\(outageCount == 1 ? "" : "s")/24h" : baseHead
                 if let net = decoded.network_label, !net.isEmpty {
                     if let prof = decoded.matched_profile, !prof.isEmpty {
                         self.networkMenuItem.title = "\(net) · \(prof)"
                     } else {
                         self.networkMenuItem.title = net
                     }
+                }
+                if let alert = decoded.latest_alert, let aid = alert.id, !aid.isEmpty {
+                    if !self.hasSeededAlertId {
+                        self.lastSeenAlertId = aid
+                        self.hasSeededAlertId = true
+                    } else if self.lastSeenAlertId != aid {
+                        self.lastSeenAlertId = aid
+                        self.deliverNotification(alert: alert)
+                    }
+                } else if !self.hasSeededAlertId {
+                    self.hasSeededAlertId = true
                 }
             }
         }.resume()
@@ -217,6 +325,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         )
         keepInMenuBarItem.state = keepInMenuBar ? .on : .off
         menu.addItem(keepInMenuBarItem)
+
+        if canUseUserNotifications {
+            let item = NSMenuItem(
+                title: "Notify on Network Dropouts",
+                action: #selector(toggleNotifyOnDropouts(_:)),
+                keyEquivalent: ""
+            )
+            item.state = notifyOnDropouts ? .on : .off
+            notifyDropoutsItem = item
+            menu.addItem(item)
+        }
 
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Quit TCP Optimizer", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -287,21 +406,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 }
 
+func resolveSafePythonExecutable(resourceURL: URL) -> String? {
+    let fm = FileManager.default
+    // 1. Standalone bundled Python runtime (CLT-free)
+    let bundled = resourceURL.appendingPathComponent("python/bin/python3").path
+    if fm.isExecutableFile(atPath: bundled) {
+        return bundled
+    }
+    // 2. Homebrew or python.org frameworks (never trigger Xcode CLT prompt)
+    let safePaths = [
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+    ]
+    for path in safePaths where fm.isExecutableFile(atPath: path) {
+        return path
+    }
+    // 3. Only invoke /usr/bin/python3 when Xcode or CLT is already installed
+    let cltReal = [
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+    ]
+    if cltReal.contains(where: { fm.isExecutableFile(atPath: $0) }) && fm.isExecutableFile(atPath: "/usr/bin/python3") {
+        return "/usr/bin/python3"
+    }
+    return nil
+}
+
 func startEmbeddedPythonBackend() -> (URL, String, Process)? {
     guard let resURL = Bundle.main.resourceURL else { return nil }
     let scriptURL = resURL.appendingPathComponent("app/tcp_optimizer.py")
     guard FileManager.default.fileExists(atPath: scriptURL.path) else { return nil }
+    guard let chosenPy = resolveSafePythonExecutable(resourceURL: resURL) else { return nil }
 
     let token = UUID().uuidString.replacingOccurrences(of: "-", with: "") + UUID().uuidString.replacingOccurrences(of: "-", with: "")
     let proc = Process()
-    let pyCandidates = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-    let chosenPy = pyCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) ?? "/usr/bin/python3"
     proc.executableURL = URL(fileURLWithPath: chosenPy)
     proc.arguments = [scriptURL.path, "--no-open"]
 
     var env = ProcessInfo.processInfo.environment
     env["TCP_OPTIMIZER_TOKEN"] = token
     env["PYTHONUNBUFFERED"] = "1"
+    if chosenPy.hasPrefix(resURL.path) {
+        env["PYTHONNOUSERSITE"] = "1"
+    }
     proc.environment = env
 
     let pipe = Pipe()
@@ -336,6 +484,7 @@ func startEmbeddedPythonBackend() -> (URL, String, Process)? {
 }
 
 let isAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+let canUseNotifications = isAppBundle && (Bundle.main.bundleIdentifier != nil)
 var resolvedURL: URL?
 var resolvedToken = ProcessInfo.processInfo.environment["TCP_OPTIMIZER_TOKEN"] ?? ""
 var managedProc: Process?
@@ -350,13 +499,29 @@ if let firstArg = cliArgs.first, let explicitURL = URL(string: firstArg) {
 }
 
 guard let finalURL = resolvedURL else {
-    fputs("Usage: TCPOptimizerHost <url> (or run inside TCP Optimizer.app)\n", stderr)
+    if isAppBundle {
+        let alertApp = NSApplication.shared
+        alertApp.setActivationPolicy(.regular)
+        let alert = NSAlert()
+        alert.messageText = "Python 3 Runtime Not Found"
+        alert.informativeText = "This app bundle was built without an embedded Python runtime, and no local Python 3 installation was detected. Install Homebrew Python (brew install python3) or use a standalone release build."
+        alert.alertStyle = .critical
+        alert.addButton(withTitle: "Quit")
+        alert.runModal()
+    } else {
+        fputs("Usage: TCPOptimizerHost <url> (or run inside TCP Optimizer.app)\n", stderr)
+    }
     exit(2)
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let delegate = AppDelegate(url: finalURL, token: resolvedToken, defaultKeepInMenuBar: isAppBundle)
+let delegate = AppDelegate(
+    url: finalURL,
+    token: resolvedToken,
+    defaultKeepInMenuBar: isAppBundle,
+    canUseNotifications: canUseNotifications
+)
 delegate.backendProcess = managedProc
 app.delegate = delegate
 app.run()
@@ -394,7 +559,16 @@ def ensure_native_host_binary():
             with open(src_path, "w", encoding="utf-8") as fh:
                 fh.write(MACOS_HOST_SWIFT)
             proc = subprocess.run(
-                [swiftc, "-O", "-framework", "Cocoa", "-framework", "WebKit", src_path, "-o", tmp_bin],
+                [
+                    swiftc,
+                    "-O",
+                    "-framework", "Cocoa",
+                    "-framework", "WebKit",
+                    "-framework", "Network",
+                    "-framework", "UserNotifications",
+                    src_path,
+                    "-o", tmp_bin,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=45,
@@ -1552,6 +1726,18 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         border-bottom: 1px solid var(--border);
       }
 
+      .incident-list {
+        max-height: 280px;
+        overflow-y: auto;
+      }
+
+      .incident-time {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+      }
+
       .hop-bar-svg {
         width: 104px;
         height: 12px;
@@ -1991,6 +2177,27 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
 
+        <div class="card stack-md" id="incident-log-card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">24-hour outage &amp; quality log</h2>
+              <p class="card-desc">
+                Records dropouts, latency spikes, captive portals, and automatic profile switches for ISP support
+              </p>
+            </div>
+            <div class="btn-row">
+              <span id="incident-summary-tag" class="tag tag-ok">0 outages · 24h</span>
+              <button type="button" id="export-incidents-btn" class="btn btn-sm" disabled>Export ISP log</button>
+              <button type="button" id="clear-incidents-btn" class="btn btn-quiet btn-sm" hidden>Clear</button>
+            </div>
+          </div>
+
+          <div id="incident-empty" class="empty-state">
+            No dropouts or latency spikes recorded in the last 24 hours — enable the live 2s monitor or menu bar companion to log outages automatically
+          </div>
+          <div id="incident-list-host" hidden></div>
+        </div>
+
         <div class="card">
           <div class="card-header">
             <div>
@@ -2046,6 +2253,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" class="btn btn-sm" data-check="ifconfig">Interfaces &amp; MTU</button>
             <button type="button" class="btn btn-sm" data-check="services">Service priority</button>
             <button type="button" class="btn btn-sm" data-check="ping">Gateway &amp; ping</button>
+            <button type="button" class="btn btn-sm" data-check="nettop">Local app traffic</button>
             <button type="button" class="btn btn-sm" data-check="traceroute">Route hops</button>
             <button type="button" class="btn btn-sm" data-check="captive">Captive portal</button>
             <button type="button" class="btn btn-sm" data-check="dns">DNS latency</button>
@@ -2057,7 +2265,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         <div id="diag-progress" class="progress-strip" hidden>
           <div class="progress-left">
-            <progress id="diag-progress-bar" max="9" value="0"></progress>
+            <progress id="diag-progress-bar" max="10" value="0"></progress>
             <span id="diag-progress-label" class="num">Running checks</span>
           </div>
           <button type="button" id="cancel-diag-btn" class="btn btn-sm">Stop</button>
@@ -2087,6 +2295,29 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       <!-- VIEW 3: QUICK FIXES -->
       <section id="view-fixes" class="stack-lg" hidden>
+        <div class="card stack-md">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Automatic profile switching &amp; scoped helper</h2>
+              <p class="card-desc">
+                Optional root-owned LaunchDaemon listening on a peer-UID-verified UNIX socket with a strict command allowlist so tuning and route switches run without repeated password prompts
+              </p>
+            </div>
+            <span id="helper-status-tag" class="tag tag-info">Not installed</span>
+          </div>
+
+          <div class="bdp-result">
+            <label class="check-field" for="auto-switch-checkbox">
+              <input type="checkbox" id="auto-switch-checkbox" name="auto_switch_profiles" checked>
+              <span>Auto-switch matched profiles on network change (pauses static DNS on captive portals)</span>
+            </label>
+            <div class="btn-row">
+              <button type="button" id="install-helper-btn" class="btn btn-primary btn-sm">Install helper</button>
+              <button type="button" id="uninstall-helper-btn" class="btn btn-sm">Remove helper</button>
+            </div>
+          </div>
+        </div>
+
         <div class="card stack-md">
           <div class="card-header">
             <div>
@@ -2152,10 +2383,16 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             </div>
 
             <div class="bdp-result">
-              <label class="check-field" for="profile-bind-checkbox">
-                <input type="checkbox" id="profile-bind-checkbox" name="bind_current" checked>
-                <span>Match automatically to current route signature</span>
-              </label>
+              <div class="btn-row">
+                <label class="check-field" for="profile-bind-checkbox">
+                  <input type="checkbox" id="profile-bind-checkbox" name="bind_current" checked>
+                  <span>Bind to current route signature</span>
+                </label>
+                <label class="check-field" for="profile-auto-apply-checkbox">
+                  <input type="checkbox" id="profile-auto-apply-checkbox" name="auto_apply" checked>
+                  <span>Auto-apply when matched</span>
+                </label>
+              </div>
               <button type="submit" id="save-profile-btn" class="btn btn-primary btn-sm">Save network profile</button>
             </div>
           </form>
@@ -2559,6 +2796,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         "ifconfig",
         "services",
         "ping",
+        "nettop",
         "traceroute",
         "captive",
         "dns",
@@ -2572,6 +2810,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         "ifconfig",
         "services",
         "ping",
+        "nettop",
         "captive",
         "dns",
         "pmtud",
@@ -2584,6 +2823,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         ifconfig: "Interfaces + MTU",
         services: "Service Order + Proxies",
         ping: "Gateway + Internet Ping",
+        nettop: "Local App Traffic (nettop)",
         traceroute: "Route Hops (Traceroute)",
         captive: "Captive Portal Check",
         dns: "DNS Lookup",
@@ -3092,10 +3332,102 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             if (typeof res.inet_ms === "number") {
               document.getElementById("hop-inet-metric").textContent = `${res.inet_ms.toFixed(1)} ms`;
             }
+            if (res.incident) {
+              const incRes = await api("/api/incidents").catch(() => null);
+              if (incRes && incRes.ok) {
+                state.incidents = incRes.incidents || [];
+                state.incident_summary = incRes.summary || {};
+                renderIncidentLog();
+              }
+            }
           }
         } finally {
           liveProbeInFlight = false;
         }
+      }
+
+      // --- 24-Hour Incident Log ---
+      function renderIncidentLog() {
+        const incidents = state.incidents || [];
+        const summary = state.incident_summary || {};
+        const tag = document.getElementById("incident-summary-tag");
+        const emptyEl = document.getElementById("incident-empty");
+        const host = document.getElementById("incident-list-host");
+        const exportBtn = document.getElementById("export-incidents-btn");
+        const clearBtn = document.getElementById("clear-incidents-btn");
+
+        const outages = Number(summary.outages || 0);
+        const warnings = Number(summary.warnings || 0);
+        if (outages > 0) {
+          tag.className = "tag tag-error";
+          tag.textContent = `${outages} outage${outages === 1 ? "" : "s"} · 24h`;
+        } else if (warnings > 0) {
+          tag.className = "tag tag-warning";
+          tag.textContent = `${warnings} warning${warnings === 1 ? "" : "s"} · 24h`;
+        } else {
+          tag.className = "tag tag-ok";
+          tag.textContent = "0 outages · 24h";
+        }
+
+        exportBtn.disabled = incidents.length === 0;
+        clearBtn.hidden = incidents.length === 0;
+        host.replaceChildren();
+
+        if (!incidents.length) {
+          emptyEl.hidden = false;
+          host.hidden = true;
+          return;
+        }
+
+        emptyEl.hidden = true;
+        host.hidden = false;
+
+        const listEl = el("div", { className: "profile-list incident-list" });
+        for (const item of incidents) {
+          const sev = statusClass(item.severity);
+          const timeText = (item.timestamp || "").slice(11, 19) || item.timestamp || "";
+          listEl.append(
+            el("div", { className: "profile-row" }, [
+              el("div", {}, [
+                el("div", { className: "diag-title-row" }, [
+                  el("span", { className: `tag tag-${sev}`, textContent: statusLabel(item.severity) }),
+                  el("strong", { textContent: item.headline || "Network event" })
+                ]),
+                el("div", {
+                  className: "field-hint",
+                  textContent: item.network ? `${item.detail || ""} · ${item.network}` : (item.detail || "")
+                })
+              ]),
+              el("span", { className: "incident-time", textContent: timeText })
+            ])
+          );
+        }
+        host.append(listEl);
+      }
+
+      function exportIncidentLog() {
+        const incidents = state.incidents || [];
+        if (!incidents.length) return;
+        const now = new Date().toISOString().replace("T", " ").slice(0, 19);
+        const summary = state.incident_summary || {};
+        const lines = [
+          "# TCP Optimizer 24-Hour Outage & Quality Log",
+          `Generated: ${now} · macOS ${state.platform_version || ""}`,
+          `Summary (last 24h): ${summary.outages || 0} outages, ${summary.warnings || 0} warnings, ${summary.total || incidents.length} total events`,
+          ""
+        ];
+        for (const inc of incidents) {
+          const netPart = inc.network ? ` [${inc.network}]` : "";
+          lines.push(`- **${inc.timestamp || ""}** [${inc.severity || "INFO"}]${netPart} ${inc.headline || ""}: ${inc.detail || ""}`);
+        }
+        const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = el("a", { href: url, download: `tcp-optimizer-incidents-${now.slice(0, 10)}.md` });
+        document.body.append(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showNotice("Exported 24-hour ISP incident log.", "ok");
       }
 
       function initLiveMonitor() {
@@ -3345,6 +3677,64 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         ]);
       }
 
+      function createProcessTable(processes) {
+        const tbody = el("tbody");
+        for (const p of processes) {
+          const upTone = p.up_mbps >= 5.0 ? "warning" : null;
+          const dlTone = p.down_mbps >= 25.0 ? "warning" : null;
+          const retxTone = p.retx_pct >= 5.0 ? "warning" : null;
+          const sessionStr = (p.total_in_str || p.total_out_str)
+            ? `${p.total_in_str || "0 B"} / ${p.total_out_str || "0 B"}`
+            : "—";
+
+          tbody.append(
+            el("tr", {}, [
+              el("td", { textContent: p.name || "process" }),
+              el("td", { className: "num-col mono", textContent: p.pid !== null && p.pid !== undefined ? String(p.pid) : "—" }),
+              el("td", { className: "num-col mono" }, [
+                dlTone
+                  ? el("span", { className: `tag tag-${dlTone}`, textContent: p.down_rate_str || "0 B/s" })
+                  : document.createTextNode(p.down_rate_str || "0 B/s")
+              ]),
+              el("td", { className: "num-col mono" }, [
+                upTone
+                  ? el("span", { className: `tag tag-${upTone}`, textContent: p.up_rate_str || "0 B/s" })
+                  : document.createTextNode(p.up_rate_str || "0 B/s")
+              ]),
+              el("td", { className: "num-col mono", textContent: sessionStr }),
+              el("td", { className: "num-col mono" }, [
+                retxTone
+                  ? el("span", { className: `tag tag-${retxTone}`, textContent: `${p.retx_pct.toFixed(1)}%` })
+                  : document.createTextNode(typeof p.retx_pct === "number" ? `${p.retx_pct.toFixed(1)}%` : "—")
+              ])
+            ])
+          );
+        }
+
+        const capId = `proc-cap-${Math.random().toString(36).slice(2, 8)}`;
+        return el("div", {
+          className: "table-wrap",
+          tabindex: "0",
+          role: "region",
+          "aria-labelledby": capId
+        }, [
+          el("table", { className: "data-table" }, [
+            el("caption", { id: capId, className: "visually-hidden", textContent: "Local processes ranked by live network throughput and TCP retransmissions" }),
+            el("thead", {}, [
+              el("tr", {}, [
+                el("th", { scope: "col", textContent: "Process" }),
+                el("th", { scope: "col", className: "num-col", textContent: "PID" }),
+                el("th", { scope: "col", className: "num-col", textContent: "Live Down" }),
+                el("th", { scope: "col", className: "num-col", textContent: "Live Up" }),
+                el("th", { scope: "col", className: "num-col", textContent: "Session Total" }),
+                el("th", { scope: "col", className: "num-col", textContent: "TCP Retx" })
+              ])
+            ]),
+            tbody
+          ])
+        ]);
+      }
+
       function createReportCard(rep) {
         const stClass = statusClass(rep.status);
 
@@ -3381,6 +3771,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         if (Array.isArray(rep.meta?.hops) && rep.meta.hops.length) {
           cardChildren.push(createHopTable(rep.meta.hops));
+        }
+
+        if (Array.isArray(rep.meta?.processes) && rep.meta.processes.length) {
+          cardChildren.push(createProcessTable(rep.meta.processes));
         }
 
         if (rep.issues && rep.issues.length) {
@@ -3490,6 +3884,7 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
           "Service Order + Proxies",
           "Wi-Fi Link Info",
           "Gateway + Internet Ping",
+          "Local App Traffic (nettop)",
           "Route Hops (Traceroute)",
           "Captive Portal Check",
           "Path MTU Discovery",
@@ -4102,6 +4497,34 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
 
+      // --- Scoped Privileged Helper & Auto-Switch Settings ---
+      function renderHelperAndSettings() {
+        const h = state.helper || {};
+        const tag = document.getElementById("helper-status-tag");
+        const installBtn = document.getElementById("install-helper-btn");
+        const uninstallBtn = document.getElementById("uninstall-helper-btn");
+        const autoSwitchBox = document.getElementById("auto-switch-checkbox");
+
+        if (h.active) {
+          tag.className = "tag tag-ok";
+          tag.textContent = h.version ? `Active v${h.version} · zero prompts` : "Active · zero prompts";
+          installBtn.textContent = "Reinstall helper";
+          uninstallBtn.disabled = false;
+        } else if (h.installed) {
+          tag.className = "tag tag-warning";
+          tag.textContent = "Installed (starting)";
+          installBtn.textContent = "Reinstall helper";
+          uninstallBtn.disabled = false;
+        } else {
+          tag.className = "tag tag-info";
+          tag.textContent = "Not installed";
+          installBtn.textContent = "Install helper";
+          uninstallBtn.disabled = true;
+        }
+
+        autoSwitchBox.checked = Boolean(state.settings?.auto_switch_profiles ?? true);
+      }
+
       // --- Per-Network Profiles ---
       function renderNetworkProfiles() {
         const net = state.network || {};
@@ -4189,7 +4612,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
               el("div", {}, [
                 el("div", { className: "diag-title-row" }, [
                   el("strong", { textContent: prof.name }),
-                  isMatched ? el("span", { className: "tag tag-ok", textContent: "Matched route" }) : null
+                  isMatched ? el("span", { className: "tag tag-ok", textContent: "Matched route" }) : null,
+                  prof.auto_apply ? el("span", { className: "tag tag-info", textContent: "Auto-switch" }) : null
                 ]),
                 el("div", {
                   className: "field-hint",
@@ -4377,8 +4801,10 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
         const osPart = state.platform_version ? `macOS ${state.platform_version}` : "macOS";
         document.getElementById("os-badge").textContent = ver ? `${ver} · ${osPart}` : osPart;
         renderSnapshotBanner();
+        renderIncidentLog();
         renderOverviewSysctls();
         renderServices();
+        renderHelperAndSettings();
         renderNetworkProfiles();
         renderPresets();
         renderSysctlEditor();
@@ -4396,6 +4822,59 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
         document.getElementById("jump-tuning-btn").addEventListener("click", () => switchView("tuning"));
         document.getElementById("overview-trace-btn").addEventListener("click", () => runSingleCheck("traceroute"));
+        document.getElementById("export-incidents-btn").addEventListener("click", exportIncidentLog);
+        document.getElementById("clear-incidents-btn").addEventListener("click", async () => {
+          const res = await api("/api/incidents/clear", "POST", {});
+          if (res.ok) {
+            if (res.state) Object.assign(state, res.state);
+            renderIncidentLog();
+            announce("Cleared 24-hour incident log.");
+          }
+        });
+
+        document.getElementById("install-helper-btn").addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const res = await api("/api/helper/install", "POST", {});
+            if (res.ok) {
+              if (res.state) Object.assign(state, res.state);
+              renderAllFromState();
+              showNotice(res.message || "Installed scoped privileged helper.", "ok");
+            } else {
+              showNotice(res.error || "Helper installation cancelled or failed.", "error");
+            }
+          } finally {
+            btn.disabled = false;
+          }
+        });
+
+        document.getElementById("uninstall-helper-btn").addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          try {
+            const res = await api("/api/helper/uninstall", "POST", {});
+            if (res.ok) {
+              if (res.state) Object.assign(state, res.state);
+              renderAllFromState();
+              showNotice(res.message || "Removed scoped privileged helper.", "ok");
+            } else {
+              showNotice(res.error || "Failed to remove helper.", "error");
+            }
+          } finally {
+            renderHelperAndSettings();
+          }
+        });
+
+        document.getElementById("auto-switch-checkbox").addEventListener("change", async (e) => {
+          const enabled = e.currentTarget.checked;
+          const res = await api("/api/settings", "POST", { auto_switch_profiles: enabled });
+          if (res.ok) {
+            if (res.state) Object.assign(state, res.state);
+            renderHelperAndSettings();
+            announce(enabled ? "Automatic profile switching enabled." : "Automatic profile switching paused.");
+          }
+        });
 
         document.getElementById("notice-dismiss-btn").addEventListener("click", () => {
           document.getElementById("notice-bar").hidden = true;
@@ -4463,7 +4942,8 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
             dns_mode: DNS_PRESETS[dnsSel] ? "preset" : dnsSel,
             dns_servers: DNS_PRESETS[dnsSel] || null,
             mtu: document.getElementById("profile-mtu-select").value,
-            bind_current: document.getElementById("profile-bind-checkbox").checked
+            bind_current: document.getElementById("profile-bind-checkbox").checked,
+            auto_apply: document.getElementById("profile-auto-apply-checkbox").checked
           };
           const saveBtn = document.getElementById("save-profile-btn");
           saveBtn.disabled = true;
@@ -4794,6 +5274,13 @@ APP_TEMPLATE = r"""<!DOCTYPE html>
 
       window.__tcpSwitchView = switchView;
       window.__tcpRunAllChecks = runAllChecks;
+      window.__tcpRefreshState = async () => {
+        const res = await api("/api/state?fresh=1").catch(() => null);
+        if (res && res.ok && res.state) {
+          Object.assign(state, res.state);
+          renderAllFromState();
+        }
+      };
 
       initTheme();
       initFormValidation();

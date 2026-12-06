@@ -2476,6 +2476,256 @@ def parse_traceroute_output(ok, out, err, target="1.1.1.1", cmd=""):
     )
 
 
+def _format_bytes_compact(num_bytes):
+    n = float(num_bytes or 0)
+    if n >= 1073741824:
+        return f"{n / 1073741824.0:.2f} GB"
+    if n >= 1048576:
+        return f"{n / 1048576.0:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024.0:.0f} KB"
+    return f"{int(n)} B"
+
+
+def _format_rate_compact(bps_bytes_per_sec):
+    mbps = (bps_bytes_per_sec * 8.0) / 1_000_000.0
+    if mbps >= 1.0:
+        return f"{mbps:.2f} Mbps"
+    kbps = bps_bytes_per_sec / 1024.0
+    if kbps >= 1.0:
+        return f"{kbps:.1f} KB/s"
+    if bps_bytes_per_sec > 0:
+        return f"{int(round(bps_bytes_per_sec))} B/s"
+    return "0 B/s"
+
+
+def parse_nettop_output(ok, out, err, interval_sec=1.0, cmd=""):
+    """
+    Parse `nettop -P -x -L 2 -s 1 -J bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx`
+    CSV snapshots into live per-process upload/download rates and TCP
+    retransmission ratios to spot local bandwidth hogs or lossy sockets.
+    """
+    raw = (out if out else err) or ""
+    if not out and not ok:
+        return DiagnosticReport(
+            title="Local App Traffic (nettop)",
+            status="ERROR",
+            summary="Failed to sample per-process network usage.",
+            issues=[("ERROR", err or "nettop command failed")],
+            raw=raw,
+        )
+
+    samples = []
+    current_sample = None
+
+    for line in (out or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if "bytes_in" in s and "bytes_out" in s:
+            if current_sample is not None:
+                samples.append(current_sample)
+            current_sample = {}
+            continue
+        if current_sample is None:
+            current_sample = {}
+
+        parts = [p.strip() for p in s.split(",")]
+        if len(parts) < 6 or not parts[0]:
+            continue
+        raw_key = parts[0]
+        try:
+            b_in = int(parts[1] or 0)
+            b_out = int(parts[2] or 0)
+            rx_dupe = int(parts[3] or 0)
+            rx_ooo = int(parts[4] or 0)
+            re_tx = int(parts[5] or 0)
+        except ValueError:
+            continue
+
+        if "." in raw_key and raw_key.rsplit(".", 1)[1].isdigit():
+            proc_name, pid_str = raw_key.rsplit(".", 1)
+            pid = int(pid_str)
+        else:
+            proc_name = raw_key
+            pid = None
+
+        current_sample[raw_key] = {
+            "key": raw_key,
+            "name": proc_name,
+            "pid": pid,
+            "bytes_in": b_in,
+            "bytes_out": b_out,
+            "rx_dupe": rx_dupe,
+            "rx_ooo": rx_ooo,
+            "re_tx": re_tx,
+        }
+
+    if current_sample is not None:
+        samples.append(current_sample)
+
+    if not samples:
+        return DiagnosticReport(
+            title="Local App Traffic (nettop)",
+            status="INFO",
+            summary="No active network socket processes reported by nettop.",
+            raw=raw,
+            meta={"processes": [], "has_live_delta": False},
+        )
+
+    dt = max(0.2, float(interval_sec or 1.0))
+    has_delta = len(samples) >= 2
+    first = samples[0] if has_delta else {}
+    latest = samples[-1]
+
+    rows = []
+    total_down_bps = 0.0
+    total_up_bps = 0.0
+
+    for raw_key, cur in latest.items():
+        total_in = cur["bytes_in"]
+        total_out = cur["bytes_out"]
+        retx = cur["re_tx"]
+        ooo = cur["rx_ooo"]
+        dupe = cur["rx_dupe"]
+        if total_in == 0 and total_out == 0 and retx == 0 and ooo == 0:
+            continue
+
+        if has_delta:
+            prev = first.get(raw_key)
+            d_in = max(0, total_in - prev["bytes_in"]) if prev else total_in
+            d_out = max(0, total_out - prev["bytes_out"]) if prev else total_out
+            d_retx = max(0, retx - prev["re_tx"]) if prev else retx
+            down_bps = d_in / dt
+            up_bps = d_out / dt
+        else:
+            d_in = d_out = d_retx = 0
+            down_bps = up_bps = 0.0
+
+        total_down_bps += down_bps
+        total_up_bps += up_bps
+
+        retx_pct = round((retx / total_out) * 100.0, 2) if total_out >= 65536 else 0.0
+        rows.append({
+            "name": cur["name"],
+            "pid": cur["pid"],
+            "down_bps": round(down_bps, 1),
+            "up_bps": round(up_bps, 1),
+            "down_mbps": round((down_bps * 8.0) / 1_000_000.0, 2),
+            "up_mbps": round((up_bps * 8.0) / 1_000_000.0, 2),
+            "down_rate_str": _format_rate_compact(down_bps),
+            "up_rate_str": _format_rate_compact(up_bps),
+            "total_in": total_in,
+            "total_out": total_out,
+            "total_in_str": _format_bytes_compact(total_in),
+            "total_out_str": _format_bytes_compact(total_out),
+            "retx_bytes": retx,
+            "retx_delta_bytes": d_retx,
+            "retx_pct": retx_pct,
+            "ooo_bytes": ooo,
+            "dupe_bytes": dupe,
+        })
+
+    rows.sort(
+        key=lambda r: (
+            r["down_bps"] + r["up_bps"],
+            r["retx_delta_bytes"],
+            r["total_in"] + r["total_out"],
+        ),
+        reverse=True,
+    )
+    top_rows = rows[:12]
+
+    total_down_mbps = (total_down_bps * 8.0) / 1_000_000.0
+    total_up_mbps = (total_up_bps * 8.0) / 1_000_000.0
+
+    findings = [
+        ("Active Socket Processes", str(len(rows))),
+    ]
+    if has_delta:
+        findings.append((
+            "Live Local Throughput",
+            f"Down {_format_rate_compact(total_down_bps)} / Up {_format_rate_compact(total_up_bps)}"
+        ))
+    if top_rows:
+        lead = top_rows[0]
+        pid_part = f" (PID {lead['pid']})" if lead["pid"] is not None else ""
+        findings.append((
+            "Top Bandwidth Process",
+            f"{lead['name']}{pid_part} — Down {lead['down_rate_str']}, Up {lead['up_rate_str']} "
+            f"(Session: {lead['total_in_str']} in / {lead['total_out_str']} out)"
+        ))
+
+    issues = []
+    recommendations = []
+
+    if has_delta and top_rows:
+        top_up = max(rows, key=lambda r: r["up_mbps"])
+        if top_up["up_mbps"] >= 5.0:
+            pid_part = f" (PID {top_up['pid']})" if top_up["pid"] is not None else ""
+            issues.append((
+                "WARNING",
+                f"Local process '{top_up['name']}'{pid_part} is actively uploading at {top_up['up_mbps']:.1f} Mbps. "
+                "Heavy background uploads (cloud sync, backups, or VPN relays) frequently saturate asymmetric ISP upload links and cause latency spikes."
+            ))
+            recommendations.append(
+                f"Pause or throttle '{top_up['name']}' uploads, or configure router SQM upload shaping so background syncs cannot stall interactive traffic."
+            )
+
+        top_down = max(rows, key=lambda r: r["down_mbps"])
+        if top_down["down_mbps"] >= 25.0:
+            pid_part = f" (PID {top_down['pid']})" if top_down["pid"] is not None else ""
+            issues.append((
+                "WARNING",
+                f"Local process '{top_down['name']}'{pid_part} is actively downloading at {top_down['down_mbps']:.1f} Mbps during inspection."
+            ))
+            recommendations.append(
+                f"Wait for '{top_down['name']}' transfers to finish before running baseline speed or latency benchmarks."
+            )
+
+    lossy_procs = [
+        r for r in rows
+        if r["total_out"] >= 2_097_152 and r["retx_pct"] >= 5.0 and (not has_delta or r["retx_delta_bytes"] > 0 or r["retx_pct"] >= 8.0)
+    ]
+    if lossy_procs:
+        worst = max(lossy_procs, key=lambda r: r["retx_pct"])
+        pid_part = f" (PID {worst['pid']})" if worst["pid"] is not None else ""
+        issues.append((
+            "WARNING",
+            f"Elevated TCP retransmissions on '{worst['name']}'{pid_part}: {worst['retx_pct']:.1f}% of sent bytes "
+            f"({_format_bytes_compact(worst['retx_bytes'])} retransmitted)."
+        ))
+        recommendations.append(
+            "If retransmissions are isolated to one app while Gateway + Internet Ping shows 0% loss, the remote server or VPN peer is congested rather than your local link."
+        )
+
+    status = _derive_status(issues)
+    if status == "OK":
+        summary = (
+            f"No local bandwidth hogs detected ({_format_rate_compact(total_down_bps)} down / {_format_rate_compact(total_up_bps)} up across {len(rows)} processes)."
+            if has_delta
+            else f"Inspected {len(rows)} local socket processes with no abnormal retransmission rates."
+        )
+    else:
+        summary = "Active local bandwidth saturation or elevated per-process TCP retransmissions detected."
+
+    return DiagnosticReport(
+        title="Local App Traffic (nettop)",
+        status=status,
+        summary=summary,
+        findings=findings,
+        issues=issues,
+        recommendations=recommendations,
+        raw=raw,
+        meta={
+            "processes": top_rows,
+            "has_live_delta": has_delta,
+            "total_down_mbps": round(total_down_mbps, 2),
+            "total_up_mbps": round(total_up_mbps, 2),
+        },
+    )
+
+
 def synthesize_diagnostics(report_dicts):
     """
     Synthesize a list of `DiagnosticReport.to_dict()` objects into a single
@@ -2509,6 +2759,7 @@ def synthesize_diagnostics(report_dicts):
         "Service Order + Proxies",
         "Wi-Fi Link Info",
         "Gateway + Internet Ping",
+        "Local App Traffic (nettop)",
         "Route Hops (Traceroute)",
         "Captive Portal Check",
         "Path MTU Discovery",

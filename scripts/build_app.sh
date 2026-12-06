@@ -1,17 +1,37 @@
 #!/usr/bin/env bash
-# Assemble and sign a standalone native `dist/TCP Optimizer.app` bundle (and
-# optional `.dmg` disk image when `--dmg` is passed) without Xcode or py2app.
+# Assemble and sign a standalone native Universal (arm64 + x86_64)
+# `dist/TCP Optimizer.app` bundle (and optional `.dmg` disk image when `--dmg`
+# is passed) without Xcode or py2app.
+#
+# Optional flags:
+#   --dmg                      Build compressed dist/TCP-Optimizer-<ver>.dmg
+#   --bundle-python <path>     Embed a standalone relocatable Python runtime
+#                              (directory or .tar.gz/.tar.zst) into
+#                              Contents/Resources/python so clean Macs never
+#                              trigger the Xcode Command Line Tools prompt.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 CREATE_DMG=0
-for arg in "$@"; do
-  case "$arg" in
-    --dmg) CREATE_DMG=1 ;;
+BUNDLE_PYTHON=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dmg)
+      CREATE_DMG=1
+      shift
+      ;;
+    --bundle-python)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --bundle-python requires a directory or archive path" >&2
+        exit 2
+      fi
+      BUNDLE_PYTHON="$2"
+      shift 2
+      ;;
     *)
-      echo "Usage: $0 [--dmg]" >&2
+      echo "Usage: $0 [--dmg] [--bundle-python <dir-or-tarball>]" >&2
       exit 2
       ;;
   esac
@@ -34,13 +54,10 @@ APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/app"
 
-# 1. Extract and compile the native Cocoa WKWebView + NSStatusItem host
+# 1. Extract and compile the native Cocoa WKWebView + NSStatusItem + NWPathMonitor host
 python3 -c 'import ui; print(ui.MACOS_HOST_SWIFT)' > "$BUILD_TMP/host.swift"
 
-ARCH_LIST=( ${ARCHES:-} )
-if [[ ${#ARCH_LIST[@]} -eq 0 ]]; then
-  ARCH_LIST=("$(uname -m)")
-fi
+ARCH_LIST=( ${ARCHES:-arm64 x86_64} )
 
 COMPILED_BINS=()
 for arch in "${ARCH_LIST[@]}"; do
@@ -49,6 +66,8 @@ for arch in "${ARCH_LIST[@]}"; do
     -target "${arch}-apple-macos${MACOS_MIN_VERSION}" \
     -framework Cocoa \
     -framework WebKit \
+    -framework Network \
+    -framework UserNotifications \
     "$BUILD_TMP/host.swift" \
     -o "$out_bin"
   COMPILED_BINS+=("$out_bin")
@@ -73,6 +92,36 @@ done
 cp "$ROOT/tcp_optimizer.py" "$ROOT/diagnostics.py" "$ROOT/ui.py" "$APP_BUNDLE/Contents/Resources/app/"
 if [[ -f "$ROOT/LICENSE" ]]; then
   cp "$ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/"
+fi
+
+# 2b. Optional: embed standalone relocatable Python runtime (CLT-free)
+if [[ -n "$BUNDLE_PYTHON" ]]; then
+  PY_DST="$APP_BUNDLE/Contents/Resources/python"
+  mkdir -p "$PY_DST"
+  if [[ -d "$BUNDLE_PYTHON" ]]; then
+    cp -R "$BUNDLE_PYTHON/." "$PY_DST/"
+  elif [[ -f "$BUNDLE_PYTHON" ]]; then
+    tar -xf "$BUNDLE_PYTHON" -C "$BUILD_TMP"
+    if [[ -d "$BUILD_TMP/python" ]]; then
+      cp -R "$BUILD_TMP/python/." "$PY_DST/"
+    else
+      echo "ERROR: Archive did not contain top-level python/ directory: $BUNDLE_PYTHON" >&2
+      exit 1
+    fi
+  else
+    echo "ERROR: --bundle-python path not found: $BUNDLE_PYTHON" >&2
+    exit 1
+  fi
+
+  if [[ ! -x "$PY_DST/bin/python3" ]]; then
+    echo "ERROR: Embedded runtime missing executable bin/python3 in $PY_DST" >&2
+    exit 1
+  fi
+
+  # Prune stdlib test suites and GUI modules not used by TCP Optimizer
+  rm -rf "$PY_DST"/lib/python*/test "$PY_DST"/lib/python*/idlelib "$PY_DST"/lib/python*/tkinter \
+         "$PY_DST"/lib/python*/turtledemo "$PY_DST"/lib/python*/ensurepip "$PY_DST"/share
+  find "$PY_DST" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 fi
 
 # 3. Generate Icon.icns
@@ -112,19 +161,36 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# 5. Strip extended attributes & AppleDouble files, then sign
+# 5. Strip extended attributes & AppleDouble files, then sign inside-out
 chmod -R u+w "$APP_BUNDLE"
 xattr -cr "$APP_BUNDLE"
 find "$APP_BUNDLE" -name '._*' -delete
 
-if [[ -n "$APP_IDENTITY" ]]; then
-  codesign --force --timestamp --options runtime --sign "$APP_IDENTITY" "$APP_BUNDLE"
-else
-  codesign --force --sign "-" "$APP_BUNDLE"
+sign_item() {
+  local target="$1"
+  if [[ -n "$APP_IDENTITY" ]]; then
+    codesign --force --timestamp --options runtime --sign "$APP_IDENTITY" "$target"
+  else
+    codesign --force --sign "-" "$target"
+  fi
+}
+
+if [[ -d "$APP_BUNDLE/Contents/Resources/python" ]]; then
+  while IFS= read -r -d '' bin_file; do
+    if file -b "$bin_file" | grep -q "Mach-O"; then
+      sign_item "$bin_file"
+    fi
+  done < <(find "$APP_BUNDLE/Contents/Resources/python" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0)
 fi
 
+sign_item "$APP_BUNDLE"
+
 codesign --verify --deep --strict "$APP_BUNDLE"
-echo "Built and verified: $APP_BUNDLE (v${VERSION}, archs: ${ACTUAL_ARCHS})"
+PY_NOTE=""
+if [[ -d "$APP_BUNDLE/Contents/Resources/python" ]]; then
+  PY_NOTE=", standalone Python embedded"
+fi
+echo "Built and verified: $APP_BUNDLE (v${VERSION}, archs: ${ACTUAL_ARCHS}${PY_NOTE})"
 
 if [[ "$CREATE_DMG" == "1" ]]; then
   DMG_PATH="$DIST_DIR/TCP-Optimizer-${VERSION}.dmg"
@@ -134,5 +200,8 @@ if [[ "$CREATE_DMG" == "1" ]]; then
   cp -R "$APP_BUNDLE" "$STAGE_DMG/"
   ln -s /Applications "$STAGE_DMG/Applications"
   hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE_DMG" -ov -format UDZO "$DMG_PATH" >/dev/null
+  if [[ -n "$APP_IDENTITY" ]]; then
+    codesign --force --timestamp --sign "$APP_IDENTITY" "$DMG_PATH"
+  fi
   echo "Created disk image: $DMG_PATH"
 fi
